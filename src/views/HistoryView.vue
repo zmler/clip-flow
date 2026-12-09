@@ -19,6 +19,12 @@ function formatSize(bytes: number) {
   return bytes + ' B'
 }
 
+function displayDevice(item: HistoryItem) {
+  if (!item.deviceId) return item.deviceName ?? '设备'
+  const device = net.devices.find((entry) => entry.deviceId === item.deviceId)
+  return device?.alias || device?.deviceName || item.deviceName || '设备'
+}
+
 async function copyItem(item: HistoryItem) {
   copyError.value = ''
   try {
@@ -50,7 +56,7 @@ async function copyItem(item: HistoryItem) {
         <div class="history-main">
           <div class="history-head">
             <span class="tag small" :class="{ accent: item.direction === 'received' }">
-              {{ item.direction === 'sent' ? '本机发送' : '接收自 ' + (item.deviceName ?? '设备') }}
+              {{ item.direction === 'sent' ? '本机发送' : '接收自 ' + displayDevice(item) }}
             </span>
             <span class="tag small">{{ item.contentType === 'image' ? '图片' : '文字' }}</span>
             <span class="muted mono">{{ formatTime(item.timestamp) }} · {{ formatSize(item.size) }}</span>

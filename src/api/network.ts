@@ -99,6 +99,7 @@ export interface HistoryItem {
   contentType: 'text' | 'image'
   preview: string
   size: number
+  deviceId: string | null
   deviceName: string | null
   timestamp: number
   thumbnail: string | null

@@ -51,6 +51,11 @@ async function sendTest() {
     sending.value = false
   }
 }
+
+function testDeviceName(deviceId: string, deviceName: string) {
+  const device = net.devices.find((entry) => entry.deviceId === deviceId)
+  return device?.alias || deviceName
+}
 </script>
 
 <template>
@@ -160,7 +165,7 @@ async function sendTest() {
     <ul v-if="net.inbox.length" class="inbox">
       <li v-for="(item, index) in net.inbox.slice(0, 8)" :key="index" class="inbox-item">
         <div class="inbox-head">
-          <span class="mono">{{ item.deviceName }}</span>
+          <span class="mono">{{ testDeviceName(item.deviceId, item.deviceName) }}</span>
           <span class="muted mono">{{ formatTime(item.timestamp) }}</span>
         </div>
         <p class="preview">{{ item.text }}</p>

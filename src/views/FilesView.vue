@@ -43,6 +43,11 @@ function statusLabel(status: string, message: string | null) {
   return message ?? '已发送'
 }
 
+function offerDeviceName(offer: ShareOffer) {
+  const device = net.devices.find((entry) => entry.deviceId === offer.deviceId)
+  return device?.alias || offer.deviceName
+}
+
 async function pickFiles() {
   shareError.value = ''
   const selected = await open({ multiple: true, directory: false })
@@ -141,7 +146,7 @@ async function openSavedFile(path: string) {
     <div v-if="net.offers.length" class="offers">
       <div v-for="offer in net.offers" :key="offer.shareId" class="offer">
         <div class="offer-head">
-          <span>{{ offer.deviceName }} 发来 {{ offer.files.length }} 个文件</span>
+          <span>{{ offerDeviceName(offer) }} 发来 {{ offer.files.length }} 个文件</span>
           <div class="pairing-actions">
             <button class="btn primary" @click="acceptOffer(offer)">选择目录并接收</button>
             <button class="btn ghost" @click="rejectOffer(offer)">拒绝</button>

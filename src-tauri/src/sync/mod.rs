@@ -41,6 +41,7 @@ pub struct HistoryItemView {
     pub content_type: String,
     pub preview: String,
     pub size: usize,
+    pub device_id: Option<String>,
     pub device_name: Option<String>,
     pub timestamp: i64,
     /// 图片历史的小尺寸预览（data URL）
@@ -274,6 +275,7 @@ impl ClipSync {
                         content_type: "text".to_string(),
                         preview: text.chars().take(120).collect(),
                         size: text.len(),
+                        device_id: None,
                         device_name: None,
                         timestamp: protocol::now_millis(),
                         thumbnail: None,
@@ -356,6 +358,7 @@ impl ClipSync {
                         content_type: "image".to_string(),
                         preview: format!("图片 {width}×{height}"),
                         size: png.len(),
+                        device_id: None,
                         device_name: None,
                         timestamp: protocol::now_millis(),
                         thumbnail: None,
@@ -369,7 +372,12 @@ impl ClipSync {
     }
 
     /// 处理来自已配对设备的文字事件
-    pub async fn handle_remote_text(&self, from_device_name: &str, payload: ClipboardTextPayload) {
+    pub async fn handle_remote_text(
+        &self,
+        from_device_id: &str,
+        from_device_name: &str,
+        payload: ClipboardTextPayload,
+    ) {
         let settings = self.settings();
         if !settings.enabled || !settings.text_enabled {
             tracing::debug!("文字同步已关闭，丢弃收到的文字");
@@ -429,6 +437,7 @@ impl ClipSync {
                 content_type: "text".to_string(),
                 preview: received_text.chars().take(120).collect(),
                 size: payload.size,
+                device_id: Some(from_device_id.to_string()),
                 device_name: Some(from_device_name.to_string()),
                 timestamp: protocol::now_millis(),
                 thumbnail: None,
@@ -520,6 +529,7 @@ impl ClipSync {
                 content_type: "image".to_string(),
                 preview: format!("图片 {width}×{height}"),
                 size: meta.size,
+                device_id: Some(from_device_id.to_string()),
                 device_name: Some(from_device_name.to_string()),
                 timestamp: protocol::now_millis(),
                 thumbnail: None,

@@ -239,7 +239,11 @@ pub async fn handle_connection<S>(
                                 manager.touch(&device.device_id).await;
                                 manager
                                     .clip_sync()
-                                    .handle_remote_text(&device.device_name, payload)
+                                    .handle_remote_text(
+                                        &device.device_id,
+                                        &device.device_name,
+                                        payload,
+                                    )
                                     .await;
                             }
                         } else if !paired {
