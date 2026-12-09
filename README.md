@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="src-tauri/icons/128x128.png" width="96" alt="ClipFlow" />
+  <img src="src-tauri/icons/logo.png" width="150" alt="ClipFlow" />
 </p>
 
 <h1 align="center">ClipFlow</h1>
@@ -27,7 +27,7 @@ ClipFlow 让同一局域网内的两台 Windows 电脑像共用一块剪贴板�
 - **系统通知**：收到文字、图片或文件保存完成时提醒，可在设置中关闭
 - **开机启动**：登录 Windows 后自动运行，设置页一键开关
 - **自动更新**：从 GitHub Releases 检查并安装新版本
-- **本地化**：托盘常驻、关闭窗口最小化到托盘、本地日志，无云端依赖
+- **本地化**：托盘常驻，菜单可开关同步/通知并查看已连接设备；关闭窗口最小化到托盘；本地日志，无云端依赖
 
 ## 快速开始
 

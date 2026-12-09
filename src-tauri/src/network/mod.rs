@@ -459,6 +459,7 @@ impl NetworkManager {
         if let Err(err) = self.app.emit(EVENT_DEVICES, views) {
             tracing::warn!(error = %err, "设备列表事件发送失败");
         }
+        crate::app::tray::refresh(&self.app);
     }
 
     pub fn emit_test_message(&self, device_id: String, device_name: String, text: String) {

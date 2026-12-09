@@ -91,17 +91,22 @@ pub async fn remove_trusted_device(
 #[tauri::command]
 pub async fn get_sync_settings(state: State<'_, AppState>) -> Result<SyncSettings, String> {
     Ok(state.network.clip_sync().settings())
-}#[tauri::command]
+}
+
+#[tauri::command]
 pub async fn set_sync_settings(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     enabled: bool,
     text_enabled: bool,
     image_enabled: bool,
 ) -> Result<SyncSettings, String> {
-    Ok(state
+    let settings = state
         .network
         .clip_sync()
-        .set_settings(enabled, text_enabled, image_enabled))
+        .set_settings(enabled, text_enabled, image_enabled);
+    crate::app::tray::refresh(&app);
+    Ok(settings)
 }
 
 #[tauri::command]
@@ -201,8 +206,11 @@ pub async fn get_notify_enabled(state: State<'_, AppState>) -> Result<bool, Stri
 
 #[tauri::command]
 pub async fn set_notify_enabled(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     enabled: bool,
 ) -> Result<bool, String> {
-    Ok(state.network.clip_sync().set_notify_enabled(enabled))
+    let enabled = state.network.clip_sync().set_notify_enabled(enabled);
+    crate::app::tray::refresh(&app);
+    Ok(enabled)
 }

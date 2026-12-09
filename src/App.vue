@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
+import appIcon from '../src-tauri/icons/128x128.png'
 import { useNetworkStore } from './stores/network'
 import HomeView from './views/HomeView.vue'
 import FilesView from './views/FilesView.vue'
@@ -41,51 +42,7 @@ onMounted(async () => {
     <aside class="sidebar">
       <div class="brand">
         <span class="brand-mark">
-          <svg viewBox="0 0 1024 1024" aria-hidden="true">
-            <defs>
-              <linearGradient id="brand-bg" x1="0" y1="0" x2="1" y2="1">
-                <stop offset="0%" stop-color="#FFFFFF" />
-                <stop offset="100%" stop-color="#ECF2FF" />
-              </linearGradient>
-              <linearGradient id="brand-blue" x1="0" y1="0" x2="1" y2="1">
-                <stop offset="0%" stop-color="#3B82F6" />
-                <stop offset="100%" stop-color="#1D4ED8" />
-              </linearGradient>
-              <linearGradient id="brand-purple" x1="0" y1="0" x2="1" y2="1">
-                <stop offset="0%" stop-color="#8B5CF6" />
-                <stop offset="100%" stop-color="#6D28D9" />
-              </linearGradient>
-              <linearGradient id="brand-top" x1="0" y1="0" x2="1" y2="0">
-                <stop offset="0%" stop-color="#2F6BFF" />
-                <stop offset="100%" stop-color="#6366F1" />
-              </linearGradient>
-              <linearGradient id="brand-bottom" x1="1" y1="0" x2="0" y2="0">
-                <stop offset="0%" stop-color="#C084FC" />
-                <stop offset="100%" stop-color="#8B5CF6" />
-              </linearGradient>
-            </defs>
-            <rect width="1024" height="1024" rx="230" fill="url(#brand-bg)" />
-            <path d="M340 330 H660" stroke="url(#brand-top)" stroke-width="46" stroke-linecap="round" />
-            <path d="M660 282 L748 330 L660 378 Z" fill="#6366F1" />
-            <path d="M684 760 H364" stroke="url(#brand-bottom)" stroke-width="46" stroke-linecap="round" />
-            <path d="M364 712 L276 760 L364 808 Z" fill="#8B5CF6" />
-            <rect x="120" y="628" width="286" height="44" rx="20" fill="#BFDBFE" />
-            <rect x="150" y="420" width="226" height="204" rx="24" fill="url(#brand-blue)" />
-            <rect x="232" y="452" width="62" height="106" rx="10" fill="#FFFFFF" />
-            <rect x="250" y="440" width="26" height="20" rx="7" fill="#FFFFFF" />
-            <rect x="244" y="492" width="38" height="7" rx="3.5" fill="#BFDBFE" />
-            <rect x="244" y="510" width="38" height="7" rx="3.5" fill="#BFDBFE" />
-            <rect x="244" y="528" width="26" height="7" rx="3.5" fill="#BFDBFE" />
-            <rect x="622" y="628" width="286" height="44" rx="20" fill="#DDD6FE" />
-            <rect x="652" y="420" width="226" height="204" rx="24" fill="url(#brand-purple)" />
-            <rect x="734" y="452" width="62" height="106" rx="10" fill="#FFFFFF" />
-            <rect x="752" y="440" width="26" height="20" rx="7" fill="#FFFFFF" />
-            <rect x="746" y="492" width="38" height="7" rx="3.5" fill="#DDD6FE" />
-            <rect x="746" y="510" width="38" height="7" rx="3.5" fill="#DDD6FE" />
-            <rect x="746" y="528" width="26" height="7" rx="3.5" fill="#DDD6FE" />
-            <path d="M824 236 L862 198" stroke="#60A5FA" stroke-width="24" stroke-linecap="round" />
-            <path d="M884 282 L912 254" stroke="#93C5FD" stroke-width="20" stroke-linecap="round" />
-          </svg>
+          <img :src="appIcon" alt="ClipFlow" />
         </span>
         <div class="brand-text">
           <strong>ClipFlow</strong>
@@ -111,7 +68,7 @@ onMounted(async () => {
           <span class="status-dot" :class="{ paused: !network.settings.enabled }" />
           <span>{{ network.settings.enabled ? '同步已开启' : '同步已暂停' }}</span>
         </button>
-        <span class="version mono">v1.0.1</span>
+        <span class="version mono">v1.0.2</span>
       </div>
     </aside>
 
@@ -162,10 +119,11 @@ onMounted(async () => {
   flex-shrink: 0;
 }
 
-.brand-mark svg {
+.brand-mark img {
   display: block;
   width: 100%;
   height: 100%;
+  border-radius: 9px;
 }
 
 .brand-text {

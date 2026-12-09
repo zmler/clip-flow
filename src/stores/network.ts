@@ -65,6 +65,12 @@ export const useNetworkStore = defineStore('network', () => {
     await listen<HistoryItem[]>('history-updated', (event) => {
       history.value = event.payload
     })
+    await listen<SyncSettings>('sync-settings-updated', (event) => {
+      settings.value = event.payload
+    })
+    await listen<boolean>('notify-settings-updated', (event) => {
+      notifyEnabled.value = event.payload
+    })
     await listen<ShareOffer[]>('share-offer', (event) => {
       offers.value = event.payload
     })

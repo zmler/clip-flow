@@ -32,6 +32,8 @@ const REPEAT_GUARD: Duration = Duration::from_millis(500);
 
 pub const EVENT_CLIPBOARD_SYNC: &str = "clipboard-sync";
 pub const EVENT_HISTORY: &str = "history-updated";
+pub const EVENT_SYNC_SETTINGS: &str = "sync-settings-updated";
+pub const EVENT_NOTIFY_SETTINGS: &str = "notify-settings-updated";
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -172,6 +174,9 @@ impl ClipSync {
             history_limit: snapshot.history_limit,
         };
         tracing::info!(enabled, text_enabled, image_enabled, "同步开关已更新");
+        if let Err(err) = self.app.emit(EVENT_SYNC_SETTINGS, settings) {
+            tracing::warn!(error = %err, "同步设置事件发送失败");
+        }
         settings
     }
 
@@ -213,6 +218,9 @@ impl ClipSync {
             tracing::warn!(error = %err, "通知开关写入失败");
         }
         tracing::info!(enabled, "系统通知开关已更新");
+        if let Err(err) = self.app.emit(EVENT_NOTIFY_SETTINGS, enabled) {
+            tracing::warn!(error = %err, "通知设置事件发送失败");
+        }
         snapshot.notify_enabled
     }
 
