@@ -14,6 +14,12 @@ use tauri::{Manager, WindowEvent};
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            None,
+        ))
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             let log_dir = app::logging::init(app.handle())?;
             tracing::info!(
@@ -39,7 +45,10 @@ pub fn run() {
                 "本机配置已加载"
             );
 
-            let sharing = Arc::new(sharing::Sharing::new(app.handle().clone()));
+            let sharing = Arc::new(sharing::Sharing::new(
+                app.handle().clone(),
+                clip_sync.clone(),
+            ));
             let network = Arc::new(network::NetworkManager::new(
                 app.handle().clone(),
                 config.clone(),
@@ -80,7 +89,10 @@ pub fn run() {
             commands::share_files,
             commands::list_share_offers,
             commands::accept_share,
-            commands::reject_share
+            commands::reject_share,
+            commands::cancel_share,
+            commands::get_notify_enabled,
+            commands::set_notify_enabled
         ])
         .on_window_event(|window, event| {
             // 关闭主窗口时隐藏到托盘，保持后台同步能力

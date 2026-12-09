@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use tauri::{AppHandle, Emitter};
+use tauri_plugin_notification::NotificationExt;
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
@@ -195,6 +196,41 @@ impl ClipSync {
             tracing::warn!(error = %err, "历史记录事件发送失败");
         }
         self.settings()
+    }
+
+    pub fn notify_enabled(&self) -> bool {
+        self.config.lock().unwrap().notify_enabled
+    }
+
+    /// 更新系统通知开关并持久化
+    pub fn set_notify_enabled(&self, enabled: bool) -> bool {
+        let snapshot = {
+            let mut config = self.config.lock().unwrap();
+            config.notify_enabled = enabled;
+            config.clone()
+        };
+        if let Err(err) = storage::save(&self.config_dir, &snapshot) {
+            tracing::warn!(error = %err, "通知开关写入失败");
+        }
+        tracing::info!(enabled, "系统通知开关已更新");
+        snapshot.notify_enabled
+    }
+
+    /// 发送系统通知；关闭通知或发送失败时静默跳过
+    pub fn notify(&self, title: &str, body: &str) {
+        if !self.notify_enabled() {
+            return;
+        }
+        if let Err(err) = self
+            .app
+            .notification()
+            .builder()
+            .title(title)
+            .body(body)
+            .show()
+        {
+            tracing::debug!(error = %err, "系统通知发送失败");
+        }
     }
 
     /// 系统剪贴板变化回调（运行在监听线程）
@@ -445,6 +481,10 @@ impl ClipSync {
             text: Some(received_text),
             png: None,
         });
+        self.notify(
+            "收到剪贴板文字",
+            &format!("来自 {from_device_name} 的文字已写入剪贴板"),
+        );
     }
 
     /// 处理来自已配对设备的图片事件
@@ -537,6 +577,10 @@ impl ClipSync {
             text: None,
             png: Some(png),
         });
+        self.notify(
+            "收到剪贴板图片",
+            &format!("来自 {from_device_name} 的图片 {width}×{height} 已写入剪贴板"),
+        );
     }
 
     fn device_id(&self) -> String {

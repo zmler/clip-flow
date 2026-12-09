@@ -181,3 +181,28 @@ pub async fn reject_share(state: State<'_, AppState>, share_id: String) -> Resul
         .reject_share(state.network.clone(), &share_id)
         .await
 }
+
+#[tauri::command]
+pub async fn cancel_share(
+    state: State<'_, AppState>,
+    share_id: String,
+    file_id: Option<String>,
+) -> Result<(), String> {
+    state
+        .sharing
+        .cancel_share(state.network.clone(), &share_id, file_id)
+        .await
+}
+
+#[tauri::command]
+pub async fn get_notify_enabled(state: State<'_, AppState>) -> Result<bool, String> {
+    Ok(state.network.clip_sync().notify_enabled())
+}
+
+#[tauri::command]
+pub async fn set_notify_enabled(
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<bool, String> {
+    Ok(state.network.clip_sync().set_notify_enabled(enabled))
+}

@@ -32,6 +32,7 @@ export const useNetworkStore = defineStore('network', () => {
     imageEnabled: true,
     historyLimit: 100
   })
+  const notifyEnabled = ref(true)
   const ready = ref(false)
 
   async function refresh() {
@@ -41,6 +42,7 @@ export const useNetworkStore = defineStore('network', () => {
     offers.value = await api.listShareOffers()
     history.value = await api.listHistory()
     settings.value = await api.getSyncSettings()
+    notifyEnabled.value = await api.getNotifyEnabled()
   }
 
   async function init() {
@@ -74,7 +76,11 @@ export const useNetworkStore = defineStore('network', () => {
       shareStatuses.value.unshift(event.payload)
       shareStatuses.value = shareStatuses.value.slice(0, 20)
       const key = event.payload.shareId + ':' + (event.payload.fileId ?? '')
-      if (event.payload.status === 'completed' || event.payload.status === 'failed') {
+      if (
+        event.payload.status === 'completed' ||
+        event.payload.status === 'failed' ||
+        event.payload.status === 'cancelled'
+      ) {
         const next = { ...transfers.value }
         delete next[key]
         transfers.value = next
@@ -148,6 +154,14 @@ export const useNetworkStore = defineStore('network', () => {
     offers.value = offers.value.filter((offer) => offer.shareId !== shareId)
   }
 
+  async function cancelTransfer(shareId: string, fileId?: string) {
+    await api.cancelShare(shareId, fileId)
+  }
+
+  async function setNotify(enabled: boolean) {
+    notifyEnabled.value = await api.setNotifyEnabled(enabled)
+  }
+
   async function copyHistory(id: string) {
     await api.copyHistoryItem(id)
   }
@@ -177,6 +191,7 @@ export const useNetworkStore = defineStore('network', () => {
     transfers,
     shareStatuses,
     settings,
+    notifyEnabled,
     ready,
     init,
     refresh,
@@ -192,6 +207,8 @@ export const useNetworkStore = defineStore('network', () => {
     share,
     acceptOffer,
     rejectOffer,
+    cancelTransfer,
+    setNotify,
     copyHistory,
     setHistoryLimit,
     setAlias,

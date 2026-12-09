@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -14,6 +14,7 @@ use crate::network::protocol::{
     MSG_SHARE_OFFER, MSG_SHARE_REJECT, MSG_TRANSFER_COMPLETE,
 };
 use crate::network::NetworkManager;
+use crate::sync::ClipSync;
 
 pub const MAX_SHARE_FILES: usize = 20;
 pub const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
@@ -86,18 +87,23 @@ struct DownloadState {
 
 pub struct Sharing {
     app: AppHandle,
+    clip_sync: Arc<ClipSync>,
     incoming: Mutex<HashMap<String, IncomingShare>>,
     outgoing: Mutex<HashMap<String, OutgoingShare>>,
     downloads: Mutex<HashMap<(String, String), DownloadState>>,
+    /// 已取消的传输；file_id 为空表示整个共享已取消
+    cancelled: Mutex<HashSet<(String, String)>>,
 }
 
 impl Sharing {
-    pub fn new(app: AppHandle) -> Self {
+    pub fn new(app: AppHandle, clip_sync: Arc<ClipSync>) -> Self {
         Self {
             app,
+            clip_sync,
             incoming: Mutex::new(HashMap::new()),
             outgoing: Mutex::new(HashMap::new()),
             downloads: Mutex::new(HashMap::new()),
+            cancelled: Mutex::new(HashSet::new()),
         }
     }
 
@@ -332,6 +338,124 @@ impl Sharing {
         Ok(())
     }
 
+    fn is_cancelled(&self, share_id: &str, file_id: &str) -> bool {
+        let set = self.cancelled.lock().unwrap();
+        set.contains(&(share_id.to_string(), file_id.to_string()))
+            || set.contains(&(share_id.to_string(), String::new()))
+    }
+
+    fn mark_cancelled(&self, share_id: &str, file_id: Option<&str>) {
+        self.cancelled
+            .lock()
+            .unwrap()
+            .insert((share_id.to_string(), file_id.unwrap_or_default().to_string()));
+    }
+
+    /// 取消一个共享：清理本地临时文件并通知对端停止发送
+    pub async fn cancel_share(
+        &self,
+        network: Arc<NetworkManager>,
+        share_id: &str,
+        file_id: Option<String>,
+    ) -> Result<(), String> {
+        let key_file = file_id.clone().unwrap_or_default();
+        self.mark_cancelled(share_id, file_id.as_deref());
+
+        let mut device_id: Option<String> = self
+            .incoming
+            .lock()
+            .unwrap()
+            .get(share_id)
+            .map(|share| share.device_id.clone());
+
+        // 接收方：停止接收并删除未完成的临时文件
+        let mut cancelled_downloads = Vec::new();
+        {
+            let mut downloads = self.downloads.lock().unwrap();
+            let keys: Vec<(String, String)> = downloads
+                .keys()
+                .filter(|(sid, fid)| sid == share_id && (key_file.is_empty() || *fid == key_file))
+                .cloned()
+                .collect();
+            for key in keys {
+                if let Some(state) = downloads.remove(&key) {
+                    let _ = std::fs::remove_file(&state.temp_path);
+                    cancelled_downloads.push(state);
+                }
+            }
+        }
+        for state in &cancelled_downloads {
+            self.emit_status(
+                share_id,
+                Some(state.file_id.clone()),
+                Some(state.name.clone()),
+                "cancelled",
+                Some("已取消传输".to_string()),
+            );
+        }
+        if !cancelled_downloads.is_empty() {
+            let share_done = {
+                let downloads = self.downloads.lock().unwrap();
+                !downloads.keys().any(|(sid, _)| sid == share_id)
+            };
+            if share_done {
+                self.incoming.lock().unwrap().remove(share_id);
+            }
+            self.emit_offers();
+        }
+
+        // 发送方：移除共享状态，分块任务会在下一块前检测到取消标记并停止
+        let outgoing_files = {
+            let mut outgoing = self.outgoing.lock().unwrap();
+            let files = outgoing.get(share_id).map(|share| {
+                if device_id.is_none() {
+                    device_id = Some(share.device_id.clone());
+                }
+                share.files.clone()
+            });
+            match files {
+                Some(files) => {
+                    if key_file.is_empty() {
+                        outgoing.remove(share_id);
+                    } else if let Some(share) = outgoing.get_mut(share_id) {
+                        share.files.retain(|file| file.meta.file_id != key_file);
+                    }
+                    files
+                        .into_iter()
+                        .filter(|file| key_file.is_empty() || file.meta.file_id == key_file)
+                        .collect::<Vec<_>>()
+                }
+                None => Vec::new(),
+            }
+        };
+        for file in &outgoing_files {
+            self.emit_status(
+                share_id,
+                Some(file.meta.file_id.clone()),
+                Some(file.meta.name.clone()),
+                "cancelled",
+                Some("已取消传输".to_string()),
+            );
+        }
+
+        let Some(device_id) = device_id else {
+            if cancelled_downloads.is_empty() && outgoing_files.is_empty() {
+                return Err("共享不存在或已结束".to_string());
+            }
+            return Ok(());
+        };
+
+        // 通知对端停止发送或清理接收状态
+        let error = ErrorPayload {
+            share_id: Some(share_id.to_string()),
+            file_id: file_id.clone(),
+            message: "传输已取消".to_string(),
+        };
+        let _ = network.send_json(&device_id, MSG_ERROR, &error).await;
+        tracing::info!(share_id, ?file_id, "已取消共享传输");
+        Ok(())
+    }
+
     // ---------- 连接任务入口 ----------
 
     pub async fn handle_offer(
@@ -408,10 +532,11 @@ impl Sharing {
         let device_id = from_device_id.to_string();
         for file in requested {
             let manager = network.clone();
+            let sharing = self.clone();
             let share_id = payload.share_id.clone();
             let device_id = device_id.clone();
             tauri::async_runtime::spawn(async move {
-                stream_file(manager, device_id, share_id, file).await;
+                stream_file(sharing, manager, device_id, share_id, file).await;
             });
         }
     }
@@ -563,6 +688,8 @@ impl Sharing {
                     "completed",
                     Some(final_path.display().to_string()),
                 );
+                self.clip_sync
+                    .notify("文件已保存", &format!("{} 已保存到所选目录", state.name));
             }
             Err(err) => {
                 tracing::warn!(error = %err, "保存文件失败");
@@ -584,6 +711,10 @@ impl Sharing {
         };
         if share_done {
             self.incoming.lock().unwrap().remove(&payload.share_id);
+            self.cancelled
+                .lock()
+                .unwrap()
+                .retain(|(share_id, _)| share_id != &payload.share_id);
             self.emit_offers();
         }
     }
@@ -595,18 +726,46 @@ impl Sharing {
             message = %payload.message,
             "对端报告传输错误"
         );
-        if let Some(share_id) = payload.share_id {
-            self.emit_status(&share_id, payload.file_id, None, "failed", Some(payload.message));
+        let Some(share_id) = payload.share_id else {
+            return;
+        };
+        let cancelled = payload.message.contains("取消");
+        self.mark_cancelled(&share_id, payload.file_id.as_deref());
+        {
+            let mut outgoing = self.outgoing.lock().unwrap();
+            match payload.file_id.as_deref() {
+                Some(file_id) => {
+                    if let Some(share) = outgoing.get_mut(&share_id) {
+                        share.files.retain(|file| file.meta.file_id != file_id);
+                    }
+                }
+                None => {
+                    outgoing.remove(&share_id);
+                }
+            }
         }
+        self.emit_status(
+            &share_id,
+            payload.file_id,
+            None,
+            if cancelled { "cancelled" } else { "failed" },
+            Some(payload.message),
+        );
     }
 }
 
 async fn stream_file(
+    sharing: Arc<Sharing>,
     manager: Arc<NetworkManager>,
     device_id: String,
     share_id: String,
     file: OutgoingFile,
 ) {
+    if sharing.is_cancelled(&share_id, &file.meta.file_id) {
+        tracing::info!(file = %file.meta.name, "共享已取消，跳过发送");
+        return;
+    }
+
     let mut reader = match tokio::fs::File::open(&file.path).await {
         Ok(reader) => reader,
         Err(err) => {
@@ -617,7 +776,12 @@ async fn stream_file(
 
     let mut buf = vec![0u8; CHUNK_SIZE];
     let mut offset = 0u64;
+    let mut last_emit = 0u64;
     loop {
+        if sharing.is_cancelled(&share_id, &file.meta.file_id) {
+            tracing::info!(file = %file.meta.name, "共享已取消，停止发送");
+            return;
+        }
         let read = match reader.read(&mut buf).await {
             Ok(0) => break,
             Ok(read) => read,
@@ -640,6 +804,21 @@ async fn stream_file(
             return;
         }
         offset += read as u64;
+        if offset - last_emit >= PROGRESS_STEP || offset == file.meta.size {
+            sharing.emit_progress(
+                &share_id,
+                &file.meta.file_id,
+                &file.meta.name,
+                offset,
+                file.meta.size,
+            );
+            last_emit = offset;
+        }
+    }
+
+    if sharing.is_cancelled(&share_id, &file.meta.file_id) {
+        tracing::info!(file = %file.meta.name, "共享已取消，结束发送");
+        return;
     }
 
     let complete = TransferCompletePayload {

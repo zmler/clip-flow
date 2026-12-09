@@ -40,6 +40,7 @@ function statusLabel(status: string, message: string | null) {
   if (status === 'completed') return '已保存'
   if (status === 'failed') return '失败'
   if (status === 'rejected') return '已被拒绝'
+  if (status === 'cancelled') return '已取消'
   return message ?? '已发送'
 }
 
@@ -85,6 +86,15 @@ async function rejectOffer(offer: ShareOffer) {
   shareError.value = ''
   try {
     await net.rejectOffer(offer.shareId)
+  } catch (err) {
+    shareError.value = String(err)
+  }
+}
+
+async function cancelTransfer(item: TransferProgress) {
+  shareError.value = ''
+  try {
+    await net.cancelTransfer(item.shareId, item.fileId)
   } catch (err) {
     shareError.value = String(err)
   }
@@ -166,7 +176,10 @@ async function openSavedFile(path: string) {
       <li v-for="item in progressList" :key="item.shareId + item.fileId" class="inbox-item">
         <div class="inbox-head">
           <span class="mono ellipsis">{{ item.name }}</span>
-          <span class="muted mono">{{ percent(item) }}%</span>
+          <span class="status-right">
+            <span class="muted mono">{{ percent(item) }}%</span>
+            <button class="btn small ghost" @click="cancelTransfer(item)">取消</button>
+          </span>
         </div>
         <div class="bar"><span :style="{ width: percent(item) + '%' }" /></div>
       </li>

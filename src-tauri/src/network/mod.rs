@@ -716,15 +716,42 @@ fn spawn_prune(manager: Arc<NetworkManager>) {
 }
 
 fn spawn_reconnect(manager: Arc<NetworkManager>) {
+    const MIN_DELAY: Duration = Duration::from_secs(5);
+    const MAX_DELAY: Duration = Duration::from_secs(60);
+    const IDLE_DELAY: Duration = Duration::from_secs(10);
+
     tauri::async_runtime::spawn(async move {
-        let mut ticker = tokio::time::interval(Duration::from_secs(10));
+        let mut delay = MIN_DELAY;
+        let mut first = true;
         loop {
-            ticker.tick().await;
-            for addr in manager.reconnect_targets().await {
-                if let Err(err) = manager.connect(addr).await {
-                    tracing::debug!(address = %addr, error = %err, "自动重连失败");
+            if !first {
+                tokio::time::sleep(delay).await;
+            }
+            first = false;
+
+            let targets = manager.reconnect_targets().await;
+            if targets.is_empty() {
+                // 无待重连设备时保持低频检查，连接断开后能较快触发
+                delay = MIN_DELAY;
+                tokio::time::sleep(IDLE_DELAY).await;
+                continue;
+            }
+
+            let mut any_success = false;
+            for addr in targets {
+                match manager.connect(addr).await {
+                    Ok(()) => any_success = true,
+                    Err(err) => {
+                        tracing::debug!(address = %addr, error = %err, "自动重连失败");
+                    }
                 }
             }
+            // 指数退避：5s → 10s → 20s → 40s → 60s 上限，成功后重置
+            delay = if any_success {
+                MIN_DELAY
+            } else {
+                (delay * 2).min(MAX_DELAY)
+            };
         }
     });
 }

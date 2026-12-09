@@ -89,7 +89,7 @@ export interface ShareStatus {
   shareId: string
   fileId: string | null
   name: string | null
-  status: 'sent' | 'downloading' | 'completed' | 'failed' | 'rejected'
+  status: 'sent' | 'downloading' | 'completed' | 'failed' | 'rejected' | 'cancelled'
   message: string | null
 }
 
@@ -148,6 +148,14 @@ export const acceptShare = (shareId: string, fileIds: string[], targetDir: strin
 
 export const rejectShare = (shareId: string) =>
   invoke<void>('reject_share', { shareId })
+
+export const cancelShare = (shareId: string, fileId?: string) =>
+  invoke<void>('cancel_share', { shareId, fileId: fileId ?? null })
+
+export const getNotifyEnabled = () => invoke<boolean>('get_notify_enabled')
+
+export const setNotifyEnabled = (enabled: boolean) =>
+  invoke<boolean>('set_notify_enabled', { enabled })
 
 export const listHistory = () => invoke<HistoryItem[]>('list_history')
 

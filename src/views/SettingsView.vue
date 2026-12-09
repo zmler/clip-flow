@@ -1,5 +1,12 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
+import {
+  disable as disableAutostart,
+  enable as enableAutostart,
+  isEnabled as isAutostartEnabled
+} from '@tauri-apps/plugin-autostart'
+import { check } from '@tauri-apps/plugin-updater'
+import { isPermissionGranted, requestPermission } from '@tauri-apps/plugin-notification'
 import { useNetworkStore } from '../stores/network'
 
 const net = useNetworkStore()
@@ -10,6 +17,19 @@ const sending = ref(false)
 const sendError = ref('')
 const limitDraft = ref(net.settings.historyLimit)
 const limitSaving = ref(false)
+const settingsError = ref('')
+const autostartEnabled = ref(false)
+const autostartBusy = ref(false)
+const updateStatus = ref('')
+const checkingUpdate = ref(false)
+
+onMounted(async () => {
+  try {
+    autostartEnabled.value = await isAutostartEnabled()
+  } catch (err) {
+    settingsError.value = `读取开机启动状态失败：${String(err)}`
+  }
+})
 
 watch(
   () => net.settings.historyLimit,
@@ -24,6 +44,69 @@ async function applyLimit() {
     await net.setHistoryLimit(limitDraft.value)
   } finally {
     limitSaving.value = false
+  }
+}
+
+async function toggleNotify() {
+  settingsError.value = ''
+  try {
+    if (!net.notifyEnabled) {
+      try {
+        const granted = await isPermissionGranted()
+        if (!granted && (await requestPermission()) !== 'granted') {
+          settingsError.value = '系统未授予通知权限'
+          return
+        }
+      } catch {
+        // 部分平台无需显式申请权限，继续尝试开启
+      }
+    }
+    await net.setNotify(!net.notifyEnabled)
+  } catch (err) {
+    settingsError.value = String(err)
+  }
+}
+
+async function toggleAutostart() {
+  settingsError.value = ''
+  autostartBusy.value = true
+  try {
+    if (autostartEnabled.value) {
+      await disableAutostart()
+      autostartEnabled.value = false
+    } else {
+      await enableAutostart()
+      autostartEnabled.value = true
+    }
+  } catch (err) {
+    settingsError.value = `设置开机启动失败：${String(err)}`
+    try {
+      autostartEnabled.value = await isAutostartEnabled()
+    } catch {
+      // 忽略状态刷新失败
+    }
+  } finally {
+    autostartBusy.value = false
+  }
+}
+
+async function checkUpdate() {
+  settingsError.value = ''
+  checkingUpdate.value = true
+  updateStatus.value = '正在检查更新…'
+  try {
+    const update = await check()
+    if (!update) {
+      updateStatus.value = '当前已是最新版本'
+      return
+    }
+    updateStatus.value = `发现新版本 ${update.version}，正在下载安装…`
+    await update.downloadAndInstall()
+    updateStatus.value = '更新已安装，请重启 ClipFlow 生效'
+  } catch (err) {
+    updateStatus.value = `检查更新失败：${String(err)}`
+  } finally {
+    checkingUpdate.value = false
   }
 }
 
@@ -141,6 +224,57 @@ function testDeviceName(deviceId: string, deviceName: string) {
         <span class="mono limit-value">{{ limitDraft }}</span>
       </div>
     </div>
+  </section>
+
+  <section class="card">
+    <div class="card-head">
+      <h2>系统与更新</h2>
+      <span class="tag">v1.0.0</span>
+    </div>
+
+    <div class="switch-row">
+      <div class="switch-text">
+        <span class="switch-title">系统通知</span>
+        <span class="switch-desc">收到文字、图片或文件保存完成时提醒</span>
+      </div>
+      <button
+        class="switch"
+        :class="{ on: net.notifyEnabled }"
+        role="switch"
+        :aria-checked="net.notifyEnabled"
+        @click="toggleNotify"
+      >
+        <span class="knob" />
+      </button>
+    </div>
+
+    <div class="switch-row">
+      <div class="switch-text">
+        <span class="switch-title">开机自动启动</span>
+        <span class="switch-desc">登录 Windows 后自动运行 ClipFlow</span>
+      </div>
+      <button
+        class="switch"
+        :class="{ on: autostartEnabled }"
+        role="switch"
+        :aria-checked="autostartEnabled"
+        :disabled="autostartBusy"
+        @click="toggleAutostart"
+      >
+        <span class="knob" />
+      </button>
+    </div>
+
+    <div class="switch-row">
+      <div class="switch-text">
+        <span class="switch-title">软件更新</span>
+        <span class="switch-desc">{{ updateStatus || '从 GitHub Releases 检查新版本' }}</span>
+      </div>
+      <button class="btn" :disabled="checkingUpdate" @click="checkUpdate">
+        {{ checkingUpdate ? '处理中…' : '检查更新' }}
+      </button>
+    </div>
+    <p v-if="settingsError" class="error">{{ settingsError }}</p>
   </section>
 
   <section class="card">

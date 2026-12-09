@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "ClipFlow",
-  "version": "0.1.2",
+  "version": "1.0.0",
   "identifier": "com.clipflow.desktop",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -28,11 +28,20 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "createUpdaterArtifacts": true,
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
       "icons/128x128@2x.png",
       "icons/icon.ico"
     ]
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDhDMzNDNTE2MkJERTUzRjYKUldUMlU5NHJGc1V6akl5NDA2ZjJvWThraEJDM3RIb2pYODVabHdjcHdsNE9xQ1VUUkxjYVRJajUK",
+      "endpoints": [
+        "https://github.com/zmler/clip-flow/releases/latest/download/latest.json"
+      ]
+    }
   }
 }

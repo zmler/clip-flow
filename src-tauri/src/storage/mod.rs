@@ -22,6 +22,9 @@ pub struct AppConfig {
     /// 会话内历史记录条数上限
     #[serde(default = "default_history_limit")]
     pub history_limit: u32,
+    /// 收到同步内容时是否发送系统通知
+    #[serde(default = "default_true")]
+    pub notify_enabled: bool,
 }
 
 impl AppConfig {
@@ -35,6 +38,7 @@ impl AppConfig {
             sync_text_enabled: true,
             sync_image_enabled: true,
             history_limit: 100,
+            notify_enabled: true,
         }
     }
 }

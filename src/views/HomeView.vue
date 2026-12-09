@@ -202,6 +202,14 @@ async function editAlias(device: Device) {
         </div>
         <button class="btn ghost" @click="editAlias(device)">别名</button>
         <button v-if="device.connected" class="btn ghost" @click="disconnectDevice(device)">断开</button>
+        <button
+          v-else
+          class="btn ghost"
+          :disabled="!device.ip || !device.tcpPort"
+          @click="connectDevice(device)"
+        >
+          立即重连
+        </button>
         <button class="btn danger" @click="removeTrusted(device)">移除配对</button>
       </li>
     </ul>
