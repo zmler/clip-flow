@@ -1,7 +1,10 @@
 node_modules/
 dist/
 src-tauri/target/
+src-tauri/gen/schemas/
 release/
+.trae-html-share-packages/
+.screenshots/
 *.log
 .vite/
 .DS_Store
