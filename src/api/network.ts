@@ -91,6 +91,16 @@ export interface ShareStatus {
   message: string | null
 }
 
+export interface HistoryItem {
+  id: string
+  direction: 'sent' | 'received'
+  contentType: 'text' | 'image'
+  preview: string
+  size: number
+  deviceName: string | null
+  timestamp: number
+}
+
 export const getLocalInfo = () => invoke<LocalInfo>('get_local_info')
 
 export const listDevices = () => invoke<Device[]>('list_devices')
@@ -134,3 +144,8 @@ export const acceptShare = (shareId: string, fileIds: string[], targetDir: strin
 
 export const rejectShare = (shareId: string) =>
   invoke<void>('reject_share', { shareId })
+
+export const listHistory = () => invoke<HistoryItem[]>('list_history')
+
+export const copyHistoryItem = (id: string) =>
+  invoke<void>('copy_history_item', { id })

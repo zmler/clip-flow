@@ -1,0 +1,270 @@
+<script setup lang="ts">
+import { computed, ref } from 'vue'
+import { open } from '@tauri-apps/plugin-dialog'
+import { useNetworkStore } from '../stores/network'
+import type { ShareOffer, TransferProgress } from '../api/network'
+
+const net = useNetworkStore()
+
+const shareTargetId = ref('')
+const shareError = ref('')
+const sharing = ref(false)
+
+const pendingPaths = computed(() => net.droppedPaths)
+const connectedDevices = computed(() => net.devices.filter((device) => device.connected))
+const progressList = computed(() => Object.values(net.transfers))
+
+if (connectedDevices.value.length) {
+  shareTargetId.value = connectedDevices.value[0].deviceId
+}
+
+function formatSize(bytes: number) {
+  if (bytes >= 1024 * 1024 * 1024) return (bytes / 1024 / 1024 / 1024).toFixed(2) + ' GB'
+  if (bytes >= 1024 * 1024) return (bytes / 1024 / 1024).toFixed(1) + ' MB'
+  if (bytes >= 1024) return (bytes / 1024).toFixed(1) + ' KB'
+  return bytes + ' B'
+}
+
+function fileName(path: string) {
+  return path.split(/[\\/]/).pop() ?? path
+}
+
+function percent(item: TransferProgress) {
+  if (!item.total) return 0
+  return Math.min(100, Math.round((item.received / item.total) * 100))
+}
+
+function statusLabel(status: string, message: string | null) {
+  if (status === 'downloading') return '接收中'
+  if (status === 'completed') return '已保存'
+  if (status === 'failed') return '失败'
+  if (status === 'rejected') return '已被拒绝'
+  return message ?? '已发送'
+}
+
+async function pickFiles() {
+  shareError.value = ''
+  const selected = await open({ multiple: true, directory: false })
+  if (!selected) return
+  net.setDropped(Array.isArray(selected) ? selected : [selected])
+}
+
+async function shareNow() {
+  if (!shareTargetId.value || !pendingPaths.value.length) return
+  sharing.value = true
+  shareError.value = ''
+  try {
+    const device = net.devices.find((item) => item.deviceId === shareTargetId.value)
+    await net.share(shareTargetId.value, device?.deviceName ?? '设备', pendingPaths.value)
+    net.setDropped([])
+  } catch (err) {
+    shareError.value = String(err)
+  } finally {
+    sharing.value = false
+  }
+}
+
+async function acceptOffer(offer: ShareOffer) {
+  shareError.value = ''
+  const dir = await open({ directory: true })
+  if (!dir || Array.isArray(dir)) return
+  try {
+    await net.acceptOffer(offer.shareId, offer.files.map((file) => file.fileId), dir)
+  } catch (err) {
+    shareError.value = String(err)
+  }
+}
+
+async function rejectOffer(offer: ShareOffer) {
+  shareError.value = ''
+  try {
+    await net.rejectOffer(offer.shareId)
+  } catch (err) {
+    shareError.value = String(err)
+  }
+}
+</script>
+
+<template>
+  <section class="card">
+    <div class="card-head">
+      <h2>发送文件</h2>
+      <span class="tag">{{ net.offers.length }} 个待接收</span>
+    </div>
+
+    <div class="dropzone" @click="pickFiles">
+      <span class="drop-title">拖放文件到窗口，或点击选择文件</span>
+      <span class="drop-desc">单文件不超过 2 GiB，单次最多 20 个；不支持文件夹</span>
+    </div>
+
+    <ul v-if="pendingPaths.length" class="file-list">
+      <li v-for="path in pendingPaths" :key="path" class="file-row">
+        <span class="mono ellipsis">{{ fileName(path) }}</span>
+      </li>
+    </ul>
+
+    <div class="connect-form share-form">
+      <select v-model="shareTargetId" class="input" :disabled="!connectedDevices.length">
+        <option v-if="!connectedDevices.length" value="">暂无已连接设备</option>
+        <option v-for="device in connectedDevices" :key="device.deviceId" :value="device.deviceId">
+          {{ device.deviceName }}
+        </option>
+      </select>
+      <button
+        class="btn primary"
+        :disabled="sharing || !pendingPaths.length || !shareTargetId"
+        @click="shareNow"
+      >
+        {{ sharing ? '发送中…' : '分享' }}
+      </button>
+    </div>
+    <p v-if="shareError" class="error">{{ shareError }}</p>
+    <p v-if="!connectedDevices.length" class="hint">暂无已连接设备，请先在首页完成配对连接。</p>
+  </section>
+
+  <section class="card">
+    <div class="card-head">
+      <h2>待接收</h2>
+      <span class="tag">确认后才会传输</span>
+    </div>
+
+    <div v-if="net.offers.length" class="offers">
+      <div v-for="offer in net.offers" :key="offer.shareId" class="offer">
+        <div class="offer-head">
+          <span>{{ offer.deviceName }} 发来 {{ offer.files.length }} 个文件</span>
+          <div class="pairing-actions">
+            <button class="btn primary" @click="acceptOffer(offer)">选择目录并接收</button>
+            <button class="btn ghost" @click="rejectOffer(offer)">拒绝</button>
+          </div>
+        </div>
+        <ul class="file-list">
+          <li v-for="file in offer.files" :key="file.fileId" class="file-row">
+            <span class="mono ellipsis">{{ file.name }}</span>
+            <span class="muted mono">{{ formatSize(file.size) }}</span>
+          </li>
+        </ul>
+      </div>
+    </div>
+    <p v-else class="hint">文件不会自动保存；对方确认并选择目录后才开始传输。</p>
+
+    <ul v-if="progressList.length" class="inbox">
+      <li v-for="item in progressList" :key="item.shareId + item.fileId" class="inbox-item">
+        <div class="inbox-head">
+          <span class="mono ellipsis">{{ item.name }}</span>
+          <span class="muted mono">{{ percent(item) }}%</span>
+        </div>
+        <div class="bar"><span :style="{ width: percent(item) + '%' }" /></div>
+      </li>
+    </ul>
+
+    <ul v-if="net.shareStatuses.length" class="inbox">
+      <li
+        v-for="(item, index) in net.shareStatuses.slice(0, 8)"
+        :key="item.shareId + '-' + index"
+        class="inbox-item"
+      >
+        <div class="inbox-head">
+          <span class="mono">{{ item.name ?? '共享文件' }}</span>
+          <span class="muted mono">{{ statusLabel(item.status, item.message) }}</span>
+        </div>
+        <p v-if="item.message && item.status === 'completed'" class="preview">{{ item.message }}</p>
+      </li>
+    </ul>
+  </section>
+</template>
+
+<style scoped>
+.dropzone {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 22px 12px;
+  border: 1px dashed var(--border-strong);
+  border-radius: 10px;
+  background: var(--bg-elevated);
+  cursor: pointer;
+  transition: border-color var(--transition), background var(--transition);
+}
+
+.dropzone:hover {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.drop-title {
+  color: var(--text-secondary);
+  font-size: 13px;
+}
+
+.drop-desc {
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.file-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 10px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.file-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: var(--bg-elevated);
+  font-size: 12px;
+}
+
+.share-form {
+  margin-top: 12px;
+}
+
+.offers {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.offer {
+  padding: 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  background: var(--bg-elevated);
+}
+
+.offer-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 13px;
+}
+
+.pairing-actions {
+  display: flex;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.bar {
+  height: 4px;
+  margin-top: 8px;
+  border-radius: 999px;
+  background: var(--bg);
+  overflow: hidden;
+}
+
+.bar span {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+  transition: width 0.2s linear;
+}
+</style>

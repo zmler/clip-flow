@@ -1,9 +1,23 @@
 <script setup lang="ts">
-import { onMounted } from 'vue'
+import { computed, onMounted, ref } from 'vue'
+import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { useNetworkStore } from './stores/network'
 import HomeView from './views/HomeView.vue'
+import FilesView from './views/FilesView.vue'
+import HistoryView from './views/HistoryView.vue'
+import SettingsView from './views/SettingsView.vue'
 
 const network = useNetworkStore()
+
+const active = ref<'home' | 'files' | 'history' | 'settings'>('home')
+const tabs = [
+  { key: 'home', label: '首页', title: '首页', desc: '本机信息与设备连接' },
+  { key: 'files', label: '文件分享', title: '文件分享', desc: '拖放或选择文件发送给已配对设备' },
+  { key: 'history', label: '历史记录', title: '历史记录', desc: '最近的同步内容，点击可重新复制' },
+  { key: 'settings', label: '设置', title: '设置', desc: '同步开关与调试工具' }
+] as const
+
+const current = computed(() => tabs.find((tab) => tab.key === active.value) ?? tabs[0])
 
 onMounted(async () => {
   try {
@@ -11,14 +25,15 @@ onMounted(async () => {
   } catch (err) {
     console.error('网络状态初始化失败', err)
   }
-})
 
-const navItems = [
-  { key: 'home', label: '首页', enabled: true },
-  { key: 'devices', label: '设备', enabled: false },
-  { key: 'share', label: '文件分享', enabled: false },
-  { key: 'settings', label: '设置', enabled: false }
-]
+  // 全局监听原生文件拖放：放入文件后自动切到文件分享页
+  await getCurrentWebview().onDragDropEvent((event) => {
+    if (event.payload.type === 'drop' && event.payload.paths.length) {
+      network.setDropped(event.payload.paths)
+      active.value = 'files'
+    }
+  })
+})
 </script>
 
 <template>
@@ -34,15 +49,14 @@ const navItems = [
 
       <nav class="nav">
         <button
-          v-for="item in navItems"
-          :key="item.key"
+          v-for="tab in tabs"
+          :key="tab.key"
           class="nav-item"
-          :class="{ active: item.key === 'home' }"
-          :disabled="!item.enabled"
-          :title="item.enabled ? item.label : '后续阶段实现'"
+          :class="{ active: tab.key === active }"
+          @click="active = tab.key"
         >
           <span class="nav-dot" />
-          {{ item.label }}
+          {{ tab.label }}
         </button>
       </nav>
 
@@ -58,13 +72,16 @@ const navItems = [
     <main class="content">
       <header class="content-header">
         <div>
-          <h1>首页</h1>
-          <p>本机信息与已配对设备</p>
+          <h1>{{ current.title }}</h1>
+          <p>{{ current.desc }}</p>
         </div>
-        <span class="chip">文件分享</span>
+        <span class="chip">{{ current.label }}</span>
       </header>
 
-      <HomeView />
+      <HomeView v-if="active === 'home'" />
+      <FilesView v-else-if="active === 'files'" />
+      <HistoryView v-else-if="active === 'history'" />
+      <SettingsView v-else />
     </main>
   </div>
 </template>
@@ -136,7 +153,7 @@ const navItems = [
   transition: background var(--transition), color var(--transition);
 }
 
-.nav-item:hover:not(:disabled) {
+.nav-item:hover {
   background: var(--bg-elevated);
   color: var(--text);
 }
@@ -145,11 +162,6 @@ const navItems = [
   background: var(--accent);
   color: #fff;
   font-weight: 600;
-}
-
-.nav-item:disabled {
-  opacity: 0.4;
-  cursor: default;
 }
 
 .nav-dot {

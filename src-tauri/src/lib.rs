@@ -72,6 +72,8 @@ pub fn run() {
             commands::remove_trusted_device,
             commands::get_sync_settings,
             commands::set_sync_settings,
+            commands::list_history,
+            commands::copy_history_item,
             commands::share_files,
             commands::list_share_offers,
             commands::accept_share,

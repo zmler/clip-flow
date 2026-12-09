@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -30,6 +30,28 @@ const EVENT_TTL: Duration = Duration::from_secs(600);
 const REPEAT_GUARD: Duration = Duration::from_millis(500);
 
 pub const EVENT_CLIPBOARD_SYNC: &str = "clipboard-sync";
+pub const EVENT_HISTORY: &str = "history-updated";
+/// 会话内历史记录条数上限（仅驻留内存，不落盘）
+const HISTORY_LIMIT: usize = 100;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryItemView {
+    pub id: String,
+    pub direction: String,
+    /// text | image
+    pub content_type: String,
+    pub preview: String,
+    pub size: usize,
+    pub device_name: Option<String>,
+    pub timestamp: i64,
+}
+
+struct HistoryEntry {
+    view: HistoryItemView,
+    text: Option<String>,
+    png: Option<Vec<u8>>,
+}
 
 #[derive(Debug, Clone, Copy, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -77,6 +99,7 @@ pub struct ClipSync {
     suppress: Mutex<Option<SuppressEntry>>,
     last_sent: Mutex<Option<(String, Instant)>>,
     seen_events: Mutex<HashMap<String, Instant>>,
+    history: Mutex<VecDeque<HistoryEntry>>,
 }
 
 impl ClipSync {
@@ -103,6 +126,7 @@ impl ClipSync {
             suppress: Mutex::new(None),
             last_sent: Mutex::new(None),
             seen_events: Mutex::new(HashMap::new()),
+            history: Mutex::new(VecDeque::new()),
         }
     }
 
@@ -146,16 +170,38 @@ impl ClipSync {
     }
 
     /// 系统剪贴板变化回调（运行在监听线程）
-    pub fn on_local_clipboard(&self) {
+    pub fn on_local_clipboard(self: &Arc<Self>) {
+        if self.handle_clipboard_once() {
+            return;
+        }
+        // 延迟渲染型应用（部分截图工具）事件到达时数据可能尚未就绪，稍后重试一次
+        let sync = self.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            sync.handle_clipboard_once();
+        });
+    }
+
+    /// 读取并分发一次剪贴板内容；返回是否读取到文字或图片
+    fn handle_clipboard_once(&self) -> bool {
         let settings = self.settings();
         if !settings.enabled || (!settings.text_enabled && !settings.image_enabled) {
-            return;
+            return true;
         }
 
         match read_clipboard_content(settings.text_enabled, settings.image_enabled) {
-            LocalContent::Text(text) => self.send_local_text(&text),
-            LocalContent::Image(image) => self.send_local_image(image),
-            LocalContent::Empty => {}
+            LocalContent::Text(text) => {
+                self.send_local_text(&text);
+                true
+            }
+            LocalContent::Image(image) => {
+                self.send_local_image(image);
+                true
+            }
+            LocalContent::Empty => {
+                tracing::debug!("剪贴板未读取到文字或图片内容");
+                false
+            }
         }
     }
 
@@ -194,6 +240,19 @@ impl ClipSync {
             Ok(()) => {
                 self.mark_last_sent(hash);
                 self.emit_activity("sent", text.to_string(), text.len(), None);
+                self.push_history(HistoryEntry {
+                    view: HistoryItemView {
+                        id: Uuid::new_v4().to_string(),
+                        direction: "sent".to_string(),
+                        content_type: "text".to_string(),
+                        preview: text.chars().take(120).collect(),
+                        size: text.len(),
+                        device_name: None,
+                        timestamp: protocol::now_millis(),
+                    },
+                    text: Some(text.to_string()),
+                    png: None,
+                });
             }
             Err(_) => tracing::warn!("剪贴板广播通道已关闭"),
         }
@@ -262,6 +321,19 @@ impl ClipSync {
                     png.len(),
                     None,
                 );
+                self.push_history(HistoryEntry {
+                    view: HistoryItemView {
+                        id: Uuid::new_v4().to_string(),
+                        direction: "sent".to_string(),
+                        content_type: "image".to_string(),
+                        preview: format!("图片 {width}×{height}"),
+                        size: png.len(),
+                        device_name: None,
+                        timestamp: protocol::now_millis(),
+                    },
+                    text: None,
+                    png: Some(png),
+                });
             }
             Err(_) => tracing::warn!("剪贴板广播通道已关闭"),
         }
@@ -314,12 +386,26 @@ impl ClipSync {
             bytes = payload.size,
             "已写入远端文字到剪贴板"
         );
+        let received_text = payload.text;
         self.emit_activity(
             "received",
-            payload.text,
+            received_text.clone(),
             payload.size,
             Some(from_device_name.to_string()),
         );
+        self.push_history(HistoryEntry {
+            view: HistoryItemView {
+                id: Uuid::new_v4().to_string(),
+                direction: "received".to_string(),
+                content_type: "text".to_string(),
+                preview: received_text.chars().take(120).collect(),
+                size: payload.size,
+                device_name: Some(from_device_name.to_string()),
+                timestamp: protocol::now_millis(),
+            },
+            text: Some(received_text),
+            png: None,
+        });
     }
 
     /// 处理来自已配对设备的图片事件
@@ -397,6 +483,19 @@ impl ClipSync {
             meta.size,
             Some(from_device_name.to_string()),
         );
+        self.push_history(HistoryEntry {
+            view: HistoryItemView {
+                id: Uuid::new_v4().to_string(),
+                direction: "received".to_string(),
+                content_type: "image".to_string(),
+                preview: format!("图片 {width}×{height}"),
+                size: meta.size,
+                device_name: Some(from_device_name.to_string()),
+                timestamp: protocol::now_millis(),
+            },
+            text: None,
+            png: Some(png),
+        });
     }
 
     fn device_id(&self) -> String {
@@ -441,8 +540,69 @@ impl ClipSync {
         seen.insert(event_id.to_string(), Instant::now()).is_some()
     }
 
-    fn emit_activity(&self, direction: &str, preview: String, size: usize, device_name: Option<String>) {
-        let trimmed: String = preview.chars().take(120).collect();
+    pub fn history_views(&self) -> Vec<HistoryItemView> {
+        self.history
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|entry| entry.view.clone())
+            .collect()
+    }
+
+    fn push_history(&self, entry: HistoryEntry) {
+        tracing::debug!(
+            direction = %entry.view.direction,
+            content_type = %entry.view.content_type,
+            "写入同步历史"
+        );
+        {
+            let mut history = self.history.lock().unwrap();
+            history.push_front(entry);
+            while history.len() > HISTORY_LIMIT {
+                history.pop_back();
+            }
+        }
+        if let Err(err) = self.app.emit(EVENT_HISTORY, self.history_views()) {
+            tracing::warn!(error = %err, "历史记录事件发送失败");
+        }
+    }
+
+    /// 重新复制历史条目到系统剪贴板（抑制广播，避免回环）
+    pub async fn copy_history_item(&self, id: &str) -> Result<(), String> {
+        let payload = {
+            let history = self.history.lock().unwrap();
+            history
+                .iter()
+                .find(|entry| entry.view.id == id)
+                .map(|entry| (entry.text.clone(), entry.png.clone()))
+        };
+        let Some((text, png)) = payload else {
+            return Err("历史记录不存在".to_string());
+        };
+
+        self.mark_suppressed();
+        let written = tauri::async_runtime::spawn_blocking(move || {
+            if let Some(text) = text {
+                return write_clipboard_text(&text);
+            }
+            if let Some(png) = png {
+                if let Ok((width, height, rgba)) = decode_png(&png) {
+                    return write_clipboard_image(width, height, rgba);
+                }
+            }
+            false
+        })
+        .await
+        .unwrap_or(false);
+
+        if written {
+            Ok(())
+        } else {
+            Err("写入系统剪贴板失败".to_string())
+        }
+    }
+
+    fn emit_activity(&self, direction: &str, preview: String, size: usize, device_name: Option<String>) {        let trimmed: String = preview.chars().take(120).collect();
         let activity = ClipboardActivity {
             direction: direction.to_string(),
             preview: trimmed,
@@ -457,27 +617,101 @@ impl ClipSync {
 }
 
 fn read_clipboard_content(text_enabled: bool, image_enabled: bool) -> LocalContent {
-    let mut clipboard = match arboard::Clipboard::new() {
-        Ok(clipboard) => clipboard,
-        Err(err) => {
-            tracing::debug!(error = %err, "打开剪贴板失败");
-            return LocalContent::Empty;
-        }
-    };
+    {
+        let mut clipboard = match arboard::Clipboard::new() {
+            Ok(clipboard) => clipboard,
+            Err(err) => {
+                tracing::debug!(error = %err, "打开剪贴板失败");
+                return LocalContent::Empty;
+            }
+        };
 
-    if text_enabled {
-        if let Ok(text) = clipboard.get_text() {
-            if !text.is_empty() {
-                return LocalContent::Text(text);
+        if text_enabled {
+            if let Ok(text) = clipboard.get_text() {
+                if !text.is_empty() {
+                    return LocalContent::Text(text);
+                }
+            }
+        }
+        if image_enabled {
+            if let Ok(image) = clipboard.get_image() {
+                return LocalContent::Image(image);
             }
         }
     }
+
+    // 部分截图/图片工具只提供 CF_BITMAP，arboard 读取失败时走位图兜底
     if image_enabled {
-        if let Ok(image) = clipboard.get_image() {
+        if let Some(image) = read_bitmap_fallback() {
             return LocalContent::Image(image);
         }
     }
     LocalContent::Empty
+}
+
+fn read_bitmap_fallback() -> Option<arboard::ImageData<'static>> {
+    use clipboard_win::{formats, get_clipboard};
+
+    let bmp: Vec<u8> = match get_clipboard(formats::Bitmap) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            tracing::debug!(error = %err, "剪贴板位图读取失败");
+            return None;
+        }
+    };
+    match decode_bmp(&bmp) {
+        Ok((width, height, rgba)) => Some(arboard::ImageData {
+            width,
+            height,
+            bytes: std::borrow::Cow::Owned(rgba),
+        }),
+        Err(err) => {
+            tracing::warn!(error = %err, "剪贴板位图解码失败");
+            None
+        }
+    }
+}
+
+/// 解析 clipboard-win 输出的 BMP（BI_RGB，24/32 位）为 RGBA
+fn decode_bmp(bmp: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
+    if bmp.len() < 54 || &bmp[0..2] != b"BM" {
+        return Err("不是有效的 BMP 数据".to_string());
+    }
+    let off_bits = u32::from_le_bytes(bmp[10..14].try_into().unwrap()) as usize;
+    let width = i32::from_le_bytes(bmp[18..22].try_into().unwrap());
+    let height = i32::from_le_bytes(bmp[22..26].try_into().unwrap());
+    let bpp = u16::from_le_bytes(bmp[28..30].try_into().unwrap());
+    let compression = u32::from_le_bytes(bmp[30..34].try_into().unwrap());
+
+    if width <= 0 || height == 0 || !matches!(bpp, 24 | 32) || compression != 0 {
+        return Err(format!(
+            "不支持的位图格式 width={width} height={height} bpp={bpp} compression={compression}"
+        ));
+    }
+
+    let w = width as usize;
+    let h = height.unsigned_abs() as usize;
+    let byte_per_pixel = bpp as usize / 8;
+    let row_size = ((w * bpp as usize + 31) / 32) * 4;
+    if off_bits + row_size * h > bmp.len() {
+        return Err("BMP 像素数据长度不足".to_string());
+    }
+
+    let mut rgba = vec![0u8; w * h * 4];
+    for y in 0..h {
+        let src_y = if height > 0 { h - 1 - y } else { y };
+        let src = off_bits + src_y * row_size;
+        for x in 0..w {
+            let px = src + x * byte_per_pixel;
+            let dst = (y * w + x) * 4;
+            rgba[dst] = bmp[px + 2];
+            rgba[dst + 1] = bmp[px + 1];
+            rgba[dst + 2] = bmp[px];
+            // 截图位图常见 alpha 为 0，统一按不透明处理
+            rgba[dst + 3] = 255;
+        }
+    }
+    Ok((w, h, rgba))
 }
 
 fn write_clipboard_text(text: &str) -> bool {

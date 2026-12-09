@@ -7,7 +7,7 @@ use crate::device::DeviceView;
 use crate::network::protocol::{ShareOfferPayload, TestMessagePayload, MSG_TEST};
 use crate::network::{LocalInfoView, PendingPairingView};
 use crate::sharing::ShareOfferView;
-use crate::sync::SyncSettings;
+use crate::sync::{HistoryItemView, SyncSettings};
 
 #[tauri::command]
 pub async fn get_local_info(state: State<'_, AppState>) -> Result<LocalInfoView, String> {
@@ -102,6 +102,16 @@ pub async fn set_sync_settings(
         .network
         .clip_sync()
         .set_settings(enabled, text_enabled, image_enabled))
+}
+
+#[tauri::command]
+pub async fn list_history(state: State<'_, AppState>) -> Result<Vec<HistoryItemView>, String> {
+    Ok(state.network.clip_sync().history_views())
+}
+
+#[tauri::command]
+pub async fn copy_history_item(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    state.network.clip_sync().copy_history_item(&id).await
 }
 
 #[tauri::command]

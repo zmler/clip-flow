@@ -5,6 +5,7 @@ import * as api from '../api/network'
 import type {
   ClipboardActivity,
   Device,
+  HistoryItem,
   LocalInfo,
   PendingPairing,
   ShareOffer,
@@ -20,6 +21,8 @@ export const useNetworkStore = defineStore('network', () => {
   const pending = ref<PendingPairing[]>([])
   const inbox = ref<TestMessage[]>([])
   const activities = ref<ClipboardActivity[]>([])
+  const history = ref<HistoryItem[]>([])
+  const droppedPaths = ref<string[]>([])
   const offers = ref<ShareOffer[]>([])
   const transfers = ref<Record<string, TransferProgress>>({})
   const shareStatuses = ref<ShareStatus[]>([])
@@ -31,6 +34,7 @@ export const useNetworkStore = defineStore('network', () => {
     devices.value = await api.listDevices()
     pending.value = await api.listPendingPairings()
     offers.value = await api.listShareOffers()
+    history.value = await api.listHistory()
     settings.value = await api.getSyncSettings()
   }
 
@@ -50,6 +54,9 @@ export const useNetworkStore = defineStore('network', () => {
     await listen<ClipboardActivity>('clipboard-sync', (event) => {
       activities.value.unshift(event.payload)
       activities.value = activities.value.slice(0, 20)
+    })
+    await listen<HistoryItem[]>('history-updated', (event) => {
+      history.value = event.payload
     })
     await listen<ShareOffer[]>('share-offer', (event) => {
       offers.value = event.payload
@@ -136,12 +143,22 @@ export const useNetworkStore = defineStore('network', () => {
     offers.value = offers.value.filter((offer) => offer.shareId !== shareId)
   }
 
+  async function copyHistory(id: string) {
+    await api.copyHistoryItem(id)
+  }
+
+  function setDropped(paths: string[]) {
+    droppedPaths.value = paths
+  }
+
   return {
     local,
     devices,
     pending,
     inbox,
     activities,
+    history,
+    droppedPaths,
     offers,
     transfers,
     shareStatuses,
@@ -160,6 +177,8 @@ export const useNetworkStore = defineStore('network', () => {
     toggleImage,
     share,
     acceptOffer,
-    rejectOffer
+    rejectOffer,
+    copyHistory,
+    setDropped
   }
 })
