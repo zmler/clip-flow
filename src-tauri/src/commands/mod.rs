@@ -1,0 +1,146 @@
+use std::net::SocketAddr;
+
+use tauri::State;
+
+use crate::app::state::AppState;
+use crate::device::DeviceView;
+use crate::network::protocol::{ShareOfferPayload, TestMessagePayload, MSG_TEST};
+use crate::network::{LocalInfoView, PendingPairingView};
+use crate::sharing::ShareOfferView;
+use crate::sync::SyncSettings;
+
+#[tauri::command]
+pub async fn get_local_info(state: State<'_, AppState>) -> Result<LocalInfoView, String> {
+    Ok(state.network.local_info())
+}
+
+#[tauri::command]
+pub async fn list_devices(state: State<'_, AppState>) -> Result<Vec<DeviceView>, String> {
+    Ok(state.network.device_views().await)
+}
+
+#[tauri::command]
+pub async fn connect_device(
+    state: State<'_, AppState>,
+    ip: String,
+    port: u16,
+) -> Result<(), String> {
+    let address = format!("{}:{}", ip.trim(), port);
+    let addr: SocketAddr = address
+        .parse()
+        .map_err(|_| format!("地址不合法：{address}"))?;
+    state.network.connect(addr).await
+}
+
+#[tauri::command]
+pub async fn disconnect_device(
+    state: State<'_, AppState>,
+    device_id: String,
+) -> Result<(), String> {
+    state.network.disconnect(&device_id).await;
+    state.network.emit_devices().await;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn send_test_message(
+    state: State<'_, AppState>,
+    device_id: String,
+    text: String,
+) -> Result<(), String> {
+    if text.trim().is_empty() {
+        return Err("消息内容不能为空".to_string());
+    }
+    state
+        .network
+        .send_json(&device_id, MSG_TEST, &TestMessagePayload { text })
+        .await
+}
+
+#[tauri::command]
+pub async fn list_pending_pairings(
+    state: State<'_, AppState>,
+) -> Result<Vec<PendingPairingView>, String> {
+    Ok(state.network.pending_views().await)
+}
+
+#[tauri::command]
+pub async fn accept_pairing(
+    state: State<'_, AppState>,
+    device_id: String,
+) -> Result<(), String> {
+    state.network.decide_pairing(&device_id, true).await
+}
+
+#[tauri::command]
+pub async fn reject_pairing(
+    state: State<'_, AppState>,
+    device_id: String,
+) -> Result<(), String> {
+    state.network.decide_pairing(&device_id, false).await
+}
+
+#[tauri::command]
+pub async fn remove_trusted_device(
+    state: State<'_, AppState>,
+    device_id: String,
+) -> Result<(), String> {
+    state.network.remove_trusted(&device_id).await
+}
+
+#[tauri::command]
+pub async fn get_sync_settings(state: State<'_, AppState>) -> Result<SyncSettings, String> {
+    Ok(state.network.clip_sync().settings())
+}#[tauri::command]
+pub async fn set_sync_settings(
+    state: State<'_, AppState>,
+    enabled: bool,
+    text_enabled: bool,
+    image_enabled: bool,
+) -> Result<SyncSettings, String> {
+    Ok(state
+        .network
+        .clip_sync()
+        .set_settings(enabled, text_enabled, image_enabled))
+}
+
+#[tauri::command]
+pub async fn share_files(
+    state: State<'_, AppState>,
+    device_id: String,
+    device_name: String,
+    paths: Vec<String>,
+) -> Result<ShareOfferPayload, String> {
+    state
+        .sharing
+        .prepare_share(state.network.clone(), device_id, device_name, paths)
+        .await
+}
+
+#[tauri::command]
+pub async fn list_share_offers(
+    state: State<'_, AppState>,
+) -> Result<Vec<ShareOfferView>, String> {
+    Ok(state.sharing.offer_views())
+}
+
+#[tauri::command]
+pub async fn accept_share(
+    state: State<'_, AppState>,
+    share_id: String,
+    file_ids: Vec<String>,
+    target_dir: String,
+) -> Result<(), String> {
+    state
+        .sharing
+        .accept_share(state.network.clone(), &share_id, file_ids, target_dir)
+        .await
+}
+
+#[tauri::command]
+pub async fn reject_share(state: State<'_, AppState>, share_id: String) -> Result<(), String> {
+    state
+        .sharing
+        .reject_share(state.network.clone(), &share_id)
+        .await
+}

@@ -1,0 +1,136 @@
+import { invoke } from '@tauri-apps/api/core'
+
+export interface NetInterface {
+  name: string
+  ip: string
+  netmask: string
+}
+
+export interface LocalInfo {
+  deviceId: string
+  deviceName: string
+  tcpPort: number
+  udpPort: number
+  fingerprint: string
+  shortCode: string
+  interfaces: NetInterface[]
+}
+
+export interface Device {
+  deviceId: string
+  deviceName: string
+  ip: string | null
+  tcpPort: number | null
+  online: boolean
+  connected: boolean
+  trusted: boolean
+  source: string
+  remoteAddr: string | null
+}
+
+export interface PendingPairing {
+  deviceId: string
+  deviceName: string
+  ip: string
+  tcpPort: number
+  fingerprint: string
+  shortCode: string
+  role: 'inbound' | 'outbound'
+  createdAt: number
+}
+
+export interface TestMessage {
+  deviceId: string
+  deviceName: string
+  text: string
+  timestamp: number
+}
+
+export interface SyncSettings {
+  enabled: boolean
+  textEnabled: boolean
+  imageEnabled: boolean
+}
+
+export interface ClipboardActivity {
+  direction: 'sent' | 'received'
+  preview: string
+  size: number
+  deviceName: string | null
+  timestamp: number
+}
+
+export interface ShareFileMeta {
+  fileId: string
+  name: string
+  size: number
+  hash: string
+}
+
+export interface ShareOffer {
+  shareId: string
+  deviceId: string
+  deviceName: string
+  files: ShareFileMeta[]
+  createdAt: number
+}
+
+export interface TransferProgress {
+  shareId: string
+  fileId: string
+  name: string
+  received: number
+  total: number
+}
+
+export interface ShareStatus {
+  shareId: string
+  fileId: string | null
+  name: string | null
+  status: 'sent' | 'downloading' | 'completed' | 'failed' | 'rejected'
+  message: string | null
+}
+
+export const getLocalInfo = () => invoke<LocalInfo>('get_local_info')
+
+export const listDevices = () => invoke<Device[]>('list_devices')
+
+export const listPendingPairings = () =>
+  invoke<PendingPairing[]>('list_pending_pairings')
+
+export const connectDevice = (ip: string, port: number) =>
+  invoke<void>('connect_device', { ip, port })
+
+export const disconnectDevice = (deviceId: string) =>
+  invoke<void>('disconnect_device', { deviceId })
+
+export const acceptPairing = (deviceId: string) =>
+  invoke<void>('accept_pairing', { deviceId })
+
+export const rejectPairing = (deviceId: string) =>
+  invoke<void>('reject_pairing', { deviceId })
+
+export const removeTrustedDevice = (deviceId: string) =>
+  invoke<void>('remove_trusted_device', { deviceId })
+
+export const sendTestMessage = (deviceId: string, text: string) =>
+  invoke<void>('send_test_message', { deviceId, text })
+
+export const getSyncSettings = () => invoke<SyncSettings>('get_sync_settings')
+
+export const setSyncSettings = (
+  enabled: boolean,
+  textEnabled: boolean,
+  imageEnabled: boolean
+) => invoke<SyncSettings>('set_sync_settings', { enabled, textEnabled, imageEnabled })
+
+export const shareFiles = (deviceId: string, deviceName: string, paths: string[]) =>
+  invoke<ShareOffer>('share_files', { deviceId, deviceName, paths })
+
+export const listShareOffers = () => invoke<ShareOffer[]>('list_share_offers')
+
+export const acceptShare = (shareId: string, fileIds: string[], targetDir: string) =>
+  invoke<void>('accept_share', { shareId, fileIds, targetDir })
+
+export const rejectShare = (shareId: string) =>
+  invoke<void>('reject_share', { shareId })

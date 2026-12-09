@@ -1,0 +1,701 @@
+use std::collections::HashMap;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use serde::Serialize;
+use tauri::{AppHandle, Emitter};
+use tokio::io::AsyncReadExt;
+use uuid::Uuid;
+
+use crate::network::protocol::{
+    self, ErrorPayload, FileChunkMeta, ShareAcceptPayload, ShareFileMeta, ShareOfferPayload,
+    ShareRejectPayload, TransferCompletePayload, MSG_ERROR, MSG_FILE_CHUNK, MSG_SHARE_ACCEPT,
+    MSG_SHARE_OFFER, MSG_SHARE_REJECT, MSG_TRANSFER_COMPLETE,
+};
+use crate::network::NetworkManager;
+
+pub const MAX_SHARE_FILES: usize = 20;
+pub const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const CHUNK_SIZE: usize = 256 * 1024;
+const PROGRESS_STEP: u64 = 1024 * 1024;
+
+pub const EVENT_SHARE_OFFER: &str = "share-offer";
+pub const EVENT_TRANSFER_PROGRESS: &str = "transfer-progress";
+pub const EVENT_SHARE_STATUS: &str = "share-status";
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShareOfferView {
+    pub share_id: String,
+    pub device_id: String,
+    pub device_name: String,
+    pub files: Vec<ShareFileMeta>,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TransferProgressEvent {
+    pub share_id: String,
+    pub file_id: String,
+    pub name: String,
+    pub received: u64,
+    pub total: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShareStatusEvent {
+    pub share_id: String,
+    pub file_id: Option<String>,
+    pub name: Option<String>,
+    /// sent | downloading | completed | failed | rejected
+    pub status: String,
+    pub message: Option<String>,
+}
+
+struct IncomingShare {
+    offer: ShareOfferPayload,
+    device_id: String,
+}
+
+#[derive(Clone)]
+struct OutgoingFile {
+    meta: ShareFileMeta,
+    path: PathBuf,
+}
+
+struct OutgoingShare {
+    device_id: String,
+    files: Vec<OutgoingFile>,
+}
+
+struct DownloadState {
+    share_id: String,
+    file_id: String,
+    name: String,
+    temp_path: PathBuf,
+    target_dir: PathBuf,
+    expected_hash: String,
+    total: u64,
+    received: u64,
+    hasher: blake3::Hasher,
+    last_emit: u64,
+}
+
+pub struct Sharing {
+    app: AppHandle,
+    incoming: Mutex<HashMap<String, IncomingShare>>,
+    outgoing: Mutex<HashMap<String, OutgoingShare>>,
+    downloads: Mutex<HashMap<(String, String), DownloadState>>,
+}
+
+impl Sharing {
+    pub fn new(app: AppHandle) -> Self {
+        Self {
+            app,
+            incoming: Mutex::new(HashMap::new()),
+            outgoing: Mutex::new(HashMap::new()),
+            downloads: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn offer_views(&self) -> Vec<ShareOfferView> {
+        let incoming = self.incoming.lock().unwrap();
+        let mut views: Vec<ShareOfferView> = incoming
+            .values()
+            .map(|share| ShareOfferView {
+                share_id: share.offer.share_id.clone(),
+                device_id: share.offer.device_id.clone(),
+                device_name: share.offer.device_name.clone(),
+                files: share.offer.files.clone(),
+                created_at: share.offer.created_at,
+            })
+            .collect();
+        views.sort_by_key(|view| std::cmp::Reverse(view.created_at));
+        views
+    }
+
+    fn emit_offers(&self) {
+        if let Err(err) = self.app.emit(EVENT_SHARE_OFFER, self.offer_views()) {
+            tracing::warn!(error = %err, "共享清单事件发送失败");
+        }
+    }
+
+    fn emit_progress(&self, share_id: &str, file_id: &str, name: &str, received: u64, total: u64) {
+        let event = TransferProgressEvent {
+            share_id: share_id.to_string(),
+            file_id: file_id.to_string(),
+            name: name.to_string(),
+            received,
+            total,
+        };
+        if let Err(err) = self.app.emit(EVENT_TRANSFER_PROGRESS, event) {
+            tracing::warn!(error = %err, "传输进度事件发送失败");
+        }
+    }
+
+    fn emit_status(
+        &self,
+        share_id: &str,
+        file_id: Option<String>,
+        name: Option<String>,
+        status: &str,
+        message: Option<String>,
+    ) {
+        let event = ShareStatusEvent {
+            share_id: share_id.to_string(),
+            file_id,
+            name,
+            status: status.to_string(),
+            message,
+        };
+        if let Err(err) = self.app.emit(EVENT_SHARE_STATUS, event) {
+            tracing::warn!(error = %err, "共享状态事件发送失败");
+        }
+    }
+
+    /// 生成共享清单并发送 offer；发送前已完成大小与 Hash 计算
+    pub async fn prepare_share(
+        &self,
+        network: Arc<NetworkManager>,
+        device_id: String,
+        device_name: String,
+        paths: Vec<String>,
+    ) -> Result<ShareOfferPayload, String> {
+        if paths.is_empty() {
+            return Err("请选择要分享的文件".to_string());
+        }
+        if paths.len() > MAX_SHARE_FILES {
+            return Err(format!("单次最多分享 {MAX_SHARE_FILES} 个文件"));
+        }
+
+        let mut files = Vec::new();
+        let mut outgoing_files = Vec::new();
+        for raw in paths {
+            let path = PathBuf::from(&raw);
+            let metadata = tokio::fs::metadata(&path)
+                .await
+                .map_err(|err| format!("无法读取 {}：{err}", path.display()))?;
+            if !metadata.is_file() {
+                return Err(format!("{} 不是普通文件（暂不支持文件夹）", path.display()));
+            }
+            if metadata.len() > MAX_FILE_BYTES {
+                return Err(format!("{} 超过单文件 2 GiB 限制", path.display()));
+            }
+            let name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .ok_or_else(|| format!("{} 文件名非法", path.display()))?;
+            let (size, hash) = hash_file(path.clone()).await?;
+            let meta = ShareFileMeta {
+                file_id: Uuid::new_v4().to_string(),
+                name,
+                size,
+                hash,
+            };
+            files.push(meta.clone());
+            outgoing_files.push(OutgoingFile { meta, path });
+        }
+
+        let offer = ShareOfferPayload {
+            share_id: Uuid::new_v4().to_string(),
+            device_id: network.local().device_id.clone(),
+            device_name: network.local().device_name.clone(),
+            files,
+            created_at: protocol::now_millis(),
+        };
+
+        self.outgoing.lock().unwrap().insert(
+            offer.share_id.clone(),
+            OutgoingShare {
+                device_id: device_id.clone(),
+                files: outgoing_files,
+            },
+        );
+
+        if let Err(err) = network
+            .send_json(&device_id, MSG_SHARE_OFFER, &offer)
+            .await
+        {
+            self.outgoing.lock().unwrap().remove(&offer.share_id);
+            return Err(err);
+        }
+
+        tracing::info!(
+            device = device_name,
+            files = offer.files.len(),
+            "已发送共享清单"
+        );
+        Ok(offer)
+    }
+
+    /// 接收方确认：创建临时下载文件并请求传输
+    pub async fn accept_share(
+        &self,
+        network: Arc<NetworkManager>,
+        share_id: &str,
+        file_ids: Vec<String>,
+        target_dir: String,
+    ) -> Result<(), String> {
+        let target = PathBuf::from(&target_dir);
+        let metadata = tokio::fs::metadata(&target)
+            .await
+            .map_err(|err| format!("保存目录不可用：{err}"))?;
+        if !metadata.is_dir() {
+            return Err("请选择文件夹作为保存位置".to_string());
+        }
+
+        let (device_id, selected) = {
+            let incoming = self.incoming.lock().unwrap();
+            let share = incoming
+                .get(share_id)
+                .ok_or_else(|| "共享清单不存在或已过期".to_string())?;
+            let selected: Vec<ShareFileMeta> = share
+                .offer
+                .files
+                .iter()
+                .filter(|file| file_ids.is_empty() || file_ids.contains(&file.file_id))
+                .cloned()
+                .collect();
+            (share.device_id.clone(), selected)
+        };
+        if selected.is_empty() {
+            return Err("未选择要接收的文件".to_string());
+        }
+
+        let temp_dir = std::env::temp_dir()
+            .join("clipflow-recv")
+            .join(share_id);
+        tokio::fs::create_dir_all(&temp_dir)
+            .await
+            .map_err(|err| format!("创建临时目录失败：{err}"))?;
+
+        {
+            let mut downloads = self.downloads.lock().unwrap();
+            for file in &selected {
+                downloads.insert(
+                    (share_id.to_string(), file.file_id.clone()),
+                    DownloadState {
+                        share_id: share_id.to_string(),
+                        file_id: file.file_id.clone(),
+                        name: file.name.clone(),
+                        temp_path: temp_dir.join(format!("{}.part", file.file_id)),
+                        target_dir: target.clone(),
+                        expected_hash: file.hash.clone(),
+                        total: file.size,
+                        received: 0,
+                        hasher: blake3::Hasher::new(),
+                        last_emit: 0,
+                    },
+                );
+            }
+        }
+
+        let payload = ShareAcceptPayload {
+            share_id: share_id.to_string(),
+            file_ids: selected.iter().map(|file| file.file_id.clone()).collect(),
+        };
+        network
+            .send_json(&device_id, MSG_SHARE_ACCEPT, &payload)
+            .await?;
+
+        for file in &selected {
+            self.emit_status(
+                share_id,
+                Some(file.file_id.clone()),
+                Some(file.name.clone()),
+                "downloading",
+                None,
+            );
+        }
+        Ok(())
+    }
+
+    pub async fn reject_share(&self, network: Arc<NetworkManager>, share_id: &str) -> Result<(), String> {
+        let device_id = {
+            let mut incoming = self.incoming.lock().unwrap();
+            let share = incoming
+                .remove(share_id)
+                .ok_or_else(|| "共享清单不存在或已过期".to_string())?;
+            share.device_id
+        };
+        let payload = ShareRejectPayload {
+            share_id: share_id.to_string(),
+            reason: None,
+        };
+        let _ = network
+            .send_json(&device_id, MSG_SHARE_REJECT, &payload)
+            .await;
+        self.emit_offers();
+        Ok(())
+    }
+
+    // ---------- 连接任务入口 ----------
+
+    pub async fn handle_offer(
+        &self,
+        from_device_id: &str,
+        from_device_name: &str,
+        payload: ShareOfferPayload,
+    ) {
+        if payload.device_id != from_device_id {
+            tracing::warn!("共享清单来源不一致，已忽略");
+            return;
+        }
+        if payload.files.is_empty() || payload.files.len() > MAX_SHARE_FILES {
+            tracing::warn!(files = payload.files.len(), "共享清单文件数量非法，已忽略");
+            return;
+        }
+        if payload.files.iter().any(|file| file.size > MAX_FILE_BYTES) {
+            tracing::warn!("共享清单包含超过 2 GiB 的文件，已忽略");
+            return;
+        }
+
+        self.incoming.lock().unwrap().insert(
+            payload.share_id.clone(),
+            IncomingShare {
+                offer: payload.clone(),
+                device_id: from_device_id.to_string(),
+            },
+        );
+        tracing::info!(
+            device = from_device_name,
+            files = payload.files.len(),
+            "收到共享清单（需用户确认后才传输）"
+        );
+        self.emit_offers();
+    }
+
+    pub async fn handle_accept(
+        self: &Arc<Self>,
+        network: Arc<NetworkManager>,
+        from_device_id: &str,
+        payload: ShareAcceptPayload,
+    ) {
+        // 下载请求合并进 share.accept：接收方确认后开始分块发送
+        let outgoing = {
+            let map = self.outgoing.lock().unwrap();
+            map.get(&payload.share_id).and_then(|share| {
+                if share.device_id != from_device_id {
+                    return None;
+                }
+                Some(share.files.clone())
+            })
+        };
+        let Some(files) = outgoing else {
+            tracing::warn!(share_id = %payload.share_id, "收到未知共享的接受请求");
+            return;
+        };
+
+        let requested: Vec<OutgoingFile> = files
+            .into_iter()
+            .filter(|file| {
+                payload.file_ids.is_empty() || payload.file_ids.contains(&file.meta.file_id)
+            })
+            .collect();
+        if requested.is_empty() {
+            tracing::warn!(share_id = %payload.share_id, "接受请求未包含有效文件");
+            return;
+        }
+
+        tracing::info!(
+            share_id = %payload.share_id,
+            files = requested.len(),
+            "对端已确认接收，开始分块传输"
+        );
+        let device_id = from_device_id.to_string();
+        for file in requested {
+            let manager = network.clone();
+            let share_id = payload.share_id.clone();
+            let device_id = device_id.clone();
+            tauri::async_runtime::spawn(async move {
+                stream_file(manager, device_id, share_id, file).await;
+            });
+        }
+    }
+
+    pub async fn handle_reject(&self, share_id: &str) {
+        self.outgoing.lock().unwrap().remove(share_id);
+        self.emit_status(share_id, None, None, "rejected", None);
+        tracing::info!(share_id, "对端拒绝接收共享文件");
+    }
+
+    pub async fn handle_chunk(&self, payload: &[u8]) {
+        let Some((meta, data)) = protocol::unpack_chunk(payload) else {
+            tracing::warn!("文件块载荷格式非法，已忽略");
+            return;
+        };
+
+        let (temp_path, name, share_id, file_id, total, received, done) = {
+            let mut downloads = self.downloads.lock().unwrap();
+            let Some(state) = downloads.get_mut(&(meta.share_id.clone(), meta.file_id.clone())) else {
+                tracing::debug!(share_id = %meta.share_id, "未在接收中的文件块，已忽略");
+                return;
+            };
+            if meta.offset != state.received || state.received + data.len() as u64 > state.total {
+                tracing::warn!(share_id = %meta.share_id, "文件块偏移非法，终止接收");
+                let (share_id, file_id) = (state.share_id.clone(), state.file_id.clone());
+                let name = state.name.clone();
+                downloads.remove(&(meta.share_id.clone(), meta.file_id.clone()));
+                drop(downloads);
+                self.emit_status(
+                    &share_id,
+                    Some(file_id),
+                    Some(name),
+                    "failed",
+                    Some("文件块偏移非法".to_string()),
+                );
+                return;
+            }
+            state.hasher.update(&data);
+            state.received += data.len() as u64;
+            let crossed = state.received - state.last_emit >= PROGRESS_STEP
+                || state.received == state.total;
+            if crossed {
+                state.last_emit = state.received;
+            }
+            (
+                state.temp_path.clone(),
+                state.name.clone(),
+                state.share_id.clone(),
+                state.file_id.clone(),
+                state.total,
+                state.received,
+                crossed,
+            )
+        };
+
+        let write_data = data.clone();
+        let written = tauri::async_runtime::spawn_blocking(move || {
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&temp_path)?;
+            file.write_all(&write_data)?;
+            Ok::<(), std::io::Error>(())
+        })
+        .await;
+        if let Ok(Err(err)) = written {
+            tracing::warn!(error = %err, "写入临时文件失败");
+            self.emit_status(
+                &share_id,
+                Some(file_id),
+                Some(name),
+                "failed",
+                Some(format!("写入失败：{err}")),
+            );
+            return;
+        }
+        if done {
+            self.emit_progress(&share_id, &file_id, &name, received, total);
+        }
+    }
+
+    pub async fn handle_complete(
+        &self,
+        network: Arc<NetworkManager>,
+        from_device_id: &str,
+        payload: TransferCompletePayload,
+    ) {
+        let state = self
+            .downloads
+            .lock()
+            .unwrap()
+            .remove(&(payload.share_id.clone(), payload.file_id.clone()));
+        let Some(state) = state else {
+            tracing::debug!(share_id = %payload.share_id, "未知完成通知，已忽略");
+            return;
+        };
+        if state.received != state.total || payload.size != state.total {
+            self.emit_status(
+                &payload.share_id,
+                Some(payload.file_id),
+                Some(state.name),
+                "failed",
+                Some("传输大小不一致".to_string()),
+            );
+            let _ = std::fs::remove_file(&state.temp_path);
+            return;
+        }
+
+        let actual_hash = state.hasher.finalize().to_hex().to_string();
+        if actual_hash != state.expected_hash || payload.hash != state.expected_hash {
+            tracing::warn!(file = %state.name, "文件 Hash 校验失败");
+            self.emit_status(
+                &payload.share_id,
+                Some(payload.file_id.clone()),
+                Some(state.name),
+                "failed",
+                Some("Hash 校验失败".to_string()),
+            );
+            let _ = std::fs::remove_file(&state.temp_path);
+            let error = ErrorPayload {
+                share_id: Some(payload.share_id.clone()),
+                file_id: Some(payload.file_id.clone()),
+                message: "Hash 校验失败".to_string(),
+            };
+            let _ = network
+                .send_json(from_device_id, MSG_ERROR, &error)
+                .await;
+            return;
+        }
+
+        let temp_path = state.temp_path.clone();
+        let final_path = unique_target_path(&state.target_dir, &state.name);
+        let moved = tauri::async_runtime::spawn_blocking({
+            let temp_path = temp_path.clone();
+            let final_path = final_path.clone();
+            move || std::fs::rename(&temp_path, &final_path)
+        })
+        .await
+        .unwrap_or_else(|err| Err(std::io::Error::new(std::io::ErrorKind::Other, err)));
+
+        match moved {
+            Ok(()) => {
+                tracing::info!(file = %state.name, path = %final_path.display(), "文件已保存");
+                self.emit_status(
+                    &payload.share_id,
+                    Some(payload.file_id.clone()),
+                    Some(state.name.clone()),
+                    "completed",
+                    Some(final_path.display().to_string()),
+                );
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "保存文件失败");
+                self.emit_status(
+                    &payload.share_id,
+                    Some(payload.file_id.clone()),
+                    Some(state.name.clone()),
+                    "failed",
+                    Some(format!("保存失败：{err}")),
+                );
+                return;
+            }
+        }
+
+        // 当前共享的所有文件都完成后清理清单
+        let share_done = {
+            let downloads = self.downloads.lock().unwrap();
+            !downloads.keys().any(|(share_id, _)| share_id == &payload.share_id)
+        };
+        if share_done {
+            self.incoming.lock().unwrap().remove(&payload.share_id);
+            self.emit_offers();
+        }
+    }
+
+    pub async fn handle_error(&self, payload: ErrorPayload) {
+        tracing::warn!(
+            share_id = ?payload.share_id,
+            file_id = ?payload.file_id,
+            message = %payload.message,
+            "对端报告传输错误"
+        );
+        if let Some(share_id) = payload.share_id {
+            self.emit_status(&share_id, payload.file_id, None, "failed", Some(payload.message));
+        }
+    }
+}
+
+async fn stream_file(
+    manager: Arc<NetworkManager>,
+    device_id: String,
+    share_id: String,
+    file: OutgoingFile,
+) {
+    let mut reader = match tokio::fs::File::open(&file.path).await {
+        Ok(reader) => reader,
+        Err(err) => {
+            tracing::warn!(path = %file.path.display(), error = %err, "打开待发送文件失败");
+            return;
+        }
+    };
+
+    let mut buf = vec![0u8; CHUNK_SIZE];
+    let mut offset = 0u64;
+    loop {
+        let read = match reader.read(&mut buf).await {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(err) => {
+                tracing::warn!(path = %file.path.display(), error = %err, "读取待发送文件失败");
+                return;
+            }
+        };
+        let meta = FileChunkMeta {
+            share_id: share_id.clone(),
+            file_id: file.meta.file_id.clone(),
+            offset,
+        };
+        let payload = protocol::pack_chunk(&meta, &buf[..read]);
+        if let Err(err) = manager
+            .send_binary(&device_id, MSG_FILE_CHUNK, payload)
+            .await
+        {
+            tracing::warn!(error = %err, "发送文件块失败，终止传输");
+            return;
+        }
+        offset += read as u64;
+    }
+
+    let complete = TransferCompletePayload {
+        share_id,
+        file_id: file.meta.file_id,
+        size: file.meta.size,
+        hash: file.meta.hash,
+    };
+    if let Err(err) = manager
+        .send_json(&device_id, MSG_TRANSFER_COMPLETE, &complete)
+        .await
+    {
+        tracing::warn!(error = %err, "发送传输完成通知失败");
+    }
+    tracing::info!(file = %file.meta.name, bytes = offset, "共享文件发送完成");
+}
+
+async fn hash_file(path: PathBuf) -> Result<(u64, String), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut file = std::fs::File::open(&path).map_err(|err| err.to_string())?;
+        let mut hasher = blake3::Hasher::new();
+        let mut buf = vec![0u8; CHUNK_SIZE];
+        let mut size = 0u64;
+        loop {
+            let read = file.read(&mut buf).map_err(|err| err.to_string())?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buf[..read]);
+            size += read as u64;
+        }
+        Ok((size, hasher.finalize().to_hex().to_string()))
+    })
+    .await
+    .map_err(|err| err.to_string())?
+}
+
+fn unique_target_path(dir: &Path, name: &str) -> PathBuf {
+    let candidate = dir.join(name);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let path = Path::new(name);
+    let stem = path
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().to_string())
+        .unwrap_or_else(|| "file".to_string());
+    let ext = path
+        .extension()
+        .map(|ext| format!(".{}", ext.to_string_lossy()))
+        .unwrap_or_default();
+    for index in 1..1000 {
+        let next = dir.join(format!("{stem} ({index}){ext}"));
+        if !next.exists() {
+            return next;
+        }
+    }
+    candidate
+}

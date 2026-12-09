@@ -1,0 +1,66 @@
+:root {
+  --bg: #1a1a1e;
+  --bg-sidebar: #202024;
+  --bg-card: #26262b;
+  --bg-elevated: #2e2e34;
+  --border: rgba(255, 255, 255, 0.06);
+  --border-strong: rgba(255, 255, 255, 0.12);
+  --accent: #7c5cfc;
+  --accent-hover: #8b6fff;
+  --accent-soft: rgba(124, 92, 252, 0.16);
+  --text: #ededf0;
+  --text-secondary: #9a9aa3;
+  --text-muted: #6e6e76;
+  --success: #34d399;
+  --danger: #f87171;
+  --radius-card: 14px;
+  --radius-chip: 999px;
+  --transition: 160ms ease;
+
+  color-scheme: dark;
+  font-family: system-ui, -apple-system, 'Segoe UI', 'Microsoft YaHei', sans-serif;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--text);
+  background-color: var(--bg);
+  -webkit-font-smoothing: antialiased;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#app {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  overflow: hidden;
+  user-select: none;
+}
+
+button {
+  font: inherit;
+  color: inherit;
+  border: none;
+  background: none;
+  cursor: pointer;
+}
+
+code,
+.mono {
+  font-family: 'Cascadia Mono', Consolas, 'Courier New', monospace;
+  font-size: 12px;
+}
+
+::-webkit-scrollbar {
+  width: 8px;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--bg-elevated);
+  border-radius: 4px;
+}

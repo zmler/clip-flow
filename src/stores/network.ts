@@ -1,0 +1,165 @@
+import { defineStore } from 'pinia'
+import { ref } from 'vue'
+import { listen } from '@tauri-apps/api/event'
+import * as api from '../api/network'
+import type {
+  ClipboardActivity,
+  Device,
+  LocalInfo,
+  PendingPairing,
+  ShareOffer,
+  ShareStatus,
+  SyncSettings,
+  TestMessage,
+  TransferProgress
+} from '../api/network'
+
+export const useNetworkStore = defineStore('network', () => {
+  const local = ref<LocalInfo | null>(null)
+  const devices = ref<Device[]>([])
+  const pending = ref<PendingPairing[]>([])
+  const inbox = ref<TestMessage[]>([])
+  const activities = ref<ClipboardActivity[]>([])
+  const offers = ref<ShareOffer[]>([])
+  const transfers = ref<Record<string, TransferProgress>>({})
+  const shareStatuses = ref<ShareStatus[]>([])
+  const settings = ref<SyncSettings>({ enabled: true, textEnabled: true, imageEnabled: true })
+  const ready = ref(false)
+
+  async function refresh() {
+    local.value = await api.getLocalInfo()
+    devices.value = await api.listDevices()
+    pending.value = await api.listPendingPairings()
+    offers.value = await api.listShareOffers()
+    settings.value = await api.getSyncSettings()
+  }
+
+  async function init() {
+    if (ready.value) return
+    ready.value = true
+    await listen<Device[]>('device-list-updated', (event) => {
+      devices.value = event.payload
+    })
+    await listen<PendingPairing[]>('pairing-updated', (event) => {
+      pending.value = event.payload
+    })
+    await listen<TestMessage>('test-message', (event) => {
+      inbox.value.unshift(event.payload)
+      inbox.value = inbox.value.slice(0, 20)
+    })
+    await listen<ClipboardActivity>('clipboard-sync', (event) => {
+      activities.value.unshift(event.payload)
+      activities.value = activities.value.slice(0, 20)
+    })
+    await listen<ShareOffer[]>('share-offer', (event) => {
+      offers.value = event.payload
+    })
+    await listen<TransferProgress>('transfer-progress', (event) => {
+      const key = event.payload.shareId + ':' + event.payload.fileId
+      transfers.value = { ...transfers.value, [key]: event.payload }
+    })
+    await listen<ShareStatus>('share-status', (event) => {
+      shareStatuses.value.unshift(event.payload)
+      shareStatuses.value = shareStatuses.value.slice(0, 20)
+      const key = event.payload.shareId + ':' + (event.payload.fileId ?? '')
+      if (event.payload.status === 'completed' || event.payload.status === 'failed') {
+        const next = { ...transfers.value }
+        delete next[key]
+        transfers.value = next
+      }
+    })
+    await refresh()
+  }
+
+  async function connect(ip: string, port: number) {
+    await api.connectDevice(ip, port)
+    devices.value = await api.listDevices()
+  }
+
+  async function disconnect(deviceId: string) {
+    await api.disconnectDevice(deviceId)
+    devices.value = await api.listDevices()
+  }
+
+  async function accept(deviceId: string) {
+    await api.acceptPairing(deviceId)
+  }
+
+  async function reject(deviceId: string) {
+    await api.rejectPairing(deviceId)
+  }
+
+  async function removeTrusted(deviceId: string) {
+    await api.removeTrustedDevice(deviceId)
+    devices.value = await api.listDevices()
+  }
+
+  async function sendTest(deviceId: string, text: string) {
+    await api.sendTestMessage(deviceId, text)
+  }
+
+  async function toggleEnabled() {
+    settings.value = await api.setSyncSettings(
+      !settings.value.enabled,
+      settings.value.textEnabled,
+      settings.value.imageEnabled
+    )
+  }
+
+  async function toggleText() {
+    settings.value = await api.setSyncSettings(
+      settings.value.enabled,
+      !settings.value.textEnabled,
+      settings.value.imageEnabled
+    )
+  }
+
+  async function toggleImage() {
+    settings.value = await api.setSyncSettings(
+      settings.value.enabled,
+      settings.value.textEnabled,
+      !settings.value.imageEnabled
+    )
+  }
+
+  async function share(deviceId: string, deviceName: string, paths: string[]) {
+    await api.shareFiles(deviceId, deviceName, paths)
+  }
+
+  async function acceptOffer(shareId: string, fileIds: string[], targetDir: string) {
+    await api.acceptShare(shareId, fileIds, targetDir)
+    offers.value = offers.value.filter((offer) => offer.shareId !== shareId)
+  }
+
+  async function rejectOffer(shareId: string) {
+    await api.rejectShare(shareId)
+    offers.value = offers.value.filter((offer) => offer.shareId !== shareId)
+  }
+
+  return {
+    local,
+    devices,
+    pending,
+    inbox,
+    activities,
+    offers,
+    transfers,
+    shareStatuses,
+    settings,
+    ready,
+    init,
+    refresh,
+    connect,
+    disconnect,
+    accept,
+    reject,
+    removeTrusted,
+    sendTest,
+    toggleEnabled,
+    toggleText,
+    toggleImage,
+    share,
+    acceptOffer,
+    rejectOffer
+  }
+})
