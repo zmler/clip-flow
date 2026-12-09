@@ -91,6 +91,21 @@ async function removeTrusted(device: Device) {
     connectError.value = String(err)
   }
 }
+
+async function editAlias(device: Device) {
+  const input = window.prompt(
+    `为「${device.deviceName}」设置别名（留空恢复原名）`,
+    device.alias ?? ''
+  )
+  if (input === null) return
+  connectError.value = ''
+  try {
+    const alias = input.trim()
+    await net.setAlias(device.deviceId, alias ? alias : null)
+  } catch (err) {
+    connectError.value = String(err)
+  }
+}
 </script>
 
 <template>
@@ -177,13 +192,15 @@ async function removeTrusted(device: Device) {
         <span class="status-dot" :class="{ offline: !device.connected }" />
         <div class="device-main">
           <div class="device-title">
-            <span>{{ device.deviceName }}</span>
+            <span>{{ device.alias || device.deviceName }}</span>
+            <span v-if="device.alias" class="tag small">{{ device.deviceName }}</span>
             <span class="tag small accent">{{ device.connected ? '已连接' : '离线' }}</span>
           </div>
           <div class="device-meta mono">
             {{ device.ip ?? '地址未知' }}:{{ device.tcpPort ?? '—' }} · {{ shortId(device.deviceId) }}
           </div>
         </div>
+        <button class="btn ghost" @click="editAlias(device)">别名</button>
         <button v-if="device.connected" class="btn ghost" @click="disconnectDevice(device)">断开</button>
         <button class="btn danger" @click="removeTrusted(device)">移除配对</button>
       </li>

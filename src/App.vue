@@ -40,7 +40,35 @@ onMounted(async () => {
   <div class="app-shell">
     <aside class="sidebar">
       <div class="brand">
-        <span class="brand-mark">CF</span>
+        <span class="brand-mark">
+          <svg viewBox="0 0 1024 1024" aria-hidden="true">
+            <defs>
+              <linearGradient id="brand-bg" x1="0" y1="0" x2="1" y2="1">
+                <stop offset="0%" stop-color="#8B5CF6" />
+                <stop offset="100%" stop-color="#4C1D95" />
+              </linearGradient>
+            </defs>
+            <rect x="32" y="32" width="960" height="960" rx="230" fill="url(#brand-bg)" />
+            <rect x="286" y="240" width="452" height="560" rx="72" fill="#FFFFFF" />
+            <rect x="404" y="182" width="216" height="108" rx="52" fill="#DDD6FE" />
+            <path
+              d="M448 612 V468 M448 468 L406 510 M448 468 L490 510"
+              stroke="#6D28D9"
+              stroke-width="46"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              fill="none"
+            />
+            <path
+              d="M576 456 V600 M576 600 L534 558 M576 600 L618 558"
+              stroke="#8B5CF6"
+              stroke-width="46"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              fill="none"
+            />
+          </svg>
+        </span>
         <div class="brand-text">
           <strong>ClipFlow</strong>
           <span>局域网剪贴板</span>
@@ -65,7 +93,7 @@ onMounted(async () => {
           <span class="status-dot" :class="{ paused: !network.settings.enabled }" />
           <span>{{ network.settings.enabled ? '同步已开启' : '同步已暂停' }}</span>
         </button>
-        <span class="version mono">v0.1.0 · P0-6</span>
+        <span class="version mono">v0.1.1</span>
       </div>
     </aside>
 
@@ -110,15 +138,16 @@ onMounted(async () => {
 }
 
 .brand-mark {
-  display: grid;
-  place-items: center;
+  display: block;
   width: 34px;
   height: 34px;
-  border-radius: 10px;
-  background: linear-gradient(135deg, #8b5cf6, #6d28d9);
-  font-size: 12px;
-  font-weight: 700;
-  letter-spacing: 0.5px;
+  flex-shrink: 0;
+}
+
+.brand-mark svg {
+  display: block;
+  width: 100%;
+  height: 100%;
 }
 
 .brand-text {

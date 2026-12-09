@@ -19,6 +19,8 @@ pub struct DeviceInfo {
 pub struct DeviceView {
     pub device_id: String,
     pub device_name: String,
+    /// 用户自定义别名，优先用于展示
+    pub alias: Option<String>,
     pub ip: Option<String>,
     pub tcp_port: Option<u16>,
     pub online: bool,
@@ -34,6 +36,9 @@ pub struct DeviceView {
 pub struct TrustedDevice {
     pub device_id: String,
     pub device_name: String,
+    /// 用户自定义别名
+    #[serde(default)]
+    pub alias: Option<String>,
     /// 对端 TLS 证书 SHA-256 指纹
     pub fingerprint: String,
     pub last_ip: Option<String>,
@@ -45,6 +50,7 @@ pub struct TrustedDevice {
 #[derive(Debug)]
 pub struct DeviceRecord {
     pub device_name: String,
+    pub alias: Option<String>,
     pub ip: Option<String>,
     pub tcp_port: Option<u16>,
     pub online: bool,
@@ -60,6 +66,7 @@ impl DeviceRecord {
     pub fn new(device_name: String) -> Self {
         Self {
             device_name,
+            alias: None,
             ip: None,
             tcp_port: None,
             online: false,
@@ -75,6 +82,7 @@ impl DeviceRecord {
         DeviceView {
             device_id: device_id.to_string(),
             device_name: self.device_name.clone(),
+            alias: self.alias.clone(),
             ip: self.ip.clone(),
             tcp_port: self.tcp_port,
             online: self.online,

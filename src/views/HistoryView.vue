@@ -45,6 +45,8 @@ async function copyItem(item: HistoryItem) {
 
     <ul v-if="net.history.length" class="history-list">
       <li v-for="item in net.history" :key="item.id" class="history-row">
+        <img v-if="item.thumbnail" class="thumb" :src="item.thumbnail" alt="图片预览" />
+        <div v-else class="thumb text-thumb">{{ item.contentType === 'image' ? '图' : '文' }}</div>
         <div class="history-main">
           <div class="history-head">
             <span class="tag small" :class="{ accent: item.direction === 'received' }">
@@ -91,6 +93,22 @@ async function copyItem(item: HistoryItem) {
 .history-main {
   flex: 1;
   min-width: 0;
+}
+
+.thumb {
+  width: 44px;
+  height: 44px;
+  flex-shrink: 0;
+  border-radius: 8px;
+  object-fit: cover;
+  background: var(--bg);
+}
+
+.text-thumb {
+  display: grid;
+  place-items: center;
+  color: var(--text-muted);
+  font-size: 12px;
 }
 
 .history-head {

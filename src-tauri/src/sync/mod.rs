@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+﻿use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -31,8 +31,6 @@ const REPEAT_GUARD: Duration = Duration::from_millis(500);
 
 pub const EVENT_CLIPBOARD_SYNC: &str = "clipboard-sync";
 pub const EVENT_HISTORY: &str = "history-updated";
-/// 会话内历史记录条数上限（仅驻留内存，不落盘）
-const HISTORY_LIMIT: usize = 100;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -45,6 +43,8 @@ pub struct HistoryItemView {
     pub size: usize,
     pub device_name: Option<String>,
     pub timestamp: i64,
+    /// 图片历史的小尺寸预览（data URL）
+    pub thumbnail: Option<String>,
 }
 
 struct HistoryEntry {
@@ -59,6 +59,7 @@ pub struct SyncSettings {
     pub enabled: bool,
     pub text_enabled: bool,
     pub image_enabled: bool,
+    pub history_limit: u32,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -109,6 +110,7 @@ impl ClipSync {
             enabled: config.sync_enabled,
             text_enabled: config.sync_text_enabled,
             image_enabled: config.sync_image_enabled,
+            history_limit: config.history_limit,
         };
         tracing::info!(
             enabled = settings.enabled,
@@ -140,6 +142,7 @@ impl ClipSync {
             enabled: config.sync_enabled,
             text_enabled: config.sync_text_enabled,
             image_enabled: config.sync_image_enabled,
+            history_limit: config.history_limit,
         }
     }
 
@@ -164,9 +167,33 @@ impl ClipSync {
             enabled,
             text_enabled,
             image_enabled,
+            history_limit: snapshot.history_limit,
         };
         tracing::info!(enabled, text_enabled, image_enabled, "同步开关已更新");
         settings
+    }
+
+    /// 调整历史记录条数上限并立即裁剪
+    pub fn set_history_limit(&self, limit: u32) -> SyncSettings {
+        let limit = limit.clamp(10, 500);
+        let snapshot = {
+            let mut config = self.config.lock().unwrap();
+            config.history_limit = limit;
+            config.clone()
+        };
+        if let Err(err) = storage::save(&self.config_dir, &snapshot) {
+            tracing::warn!(error = %err, "历史记录上限写入失败");
+        }
+        {
+            let mut history = self.history.lock().unwrap();
+            while history.len() > limit as usize {
+                history.pop_back();
+            }
+        }
+        if let Err(err) = self.app.emit(EVENT_HISTORY, self.history_views()) {
+            tracing::warn!(error = %err, "历史记录事件发送失败");
+        }
+        self.settings()
     }
 
     /// 系统剪贴板变化回调（运行在监听线程）
@@ -249,6 +276,7 @@ impl ClipSync {
                         size: text.len(),
                         device_name: None,
                         timestamp: protocol::now_millis(),
+                        thumbnail: None,
                     },
                     text: Some(text.to_string()),
                     png: None,
@@ -330,6 +358,7 @@ impl ClipSync {
                         size: png.len(),
                         device_name: None,
                         timestamp: protocol::now_millis(),
+                        thumbnail: None,
                     },
                     text: None,
                     png: Some(png),
@@ -402,6 +431,7 @@ impl ClipSync {
                 size: payload.size,
                 device_name: Some(from_device_name.to_string()),
                 timestamp: protocol::now_millis(),
+                thumbnail: None,
             },
             text: Some(received_text),
             png: None,
@@ -492,6 +522,7 @@ impl ClipSync {
                 size: meta.size,
                 device_name: Some(from_device_name.to_string()),
                 timestamp: protocol::now_millis(),
+                thumbnail: None,
             },
             text: None,
             png: Some(png),
@@ -549,16 +580,20 @@ impl ClipSync {
             .collect()
     }
 
-    fn push_history(&self, entry: HistoryEntry) {
+    fn push_history(&self, mut entry: HistoryEntry) {
+        if entry.png.is_some() {
+            entry.view.thumbnail = entry.png.as_deref().and_then(thumbnail_data_url);
+        }
         tracing::debug!(
             direction = %entry.view.direction,
             content_type = %entry.view.content_type,
             "写入同步历史"
         );
         {
+            let limit = self.config.lock().unwrap().history_limit as usize;
             let mut history = self.history.lock().unwrap();
             history.push_front(entry);
-            while history.len() > HISTORY_LIMIT {
+            while history.len() > limit {
                 history.pop_back();
             }
         }
@@ -765,6 +800,39 @@ fn decode_png(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), Box<dyn std::error::E
     }
     buf.truncate(info.buffer_size());
     Ok((info.width, info.height, buf))
+}
+
+const THUMBNAIL_MAX: u32 = 160;
+
+/// 生成历史列表用的小图（data URL），避免把原图传给前端
+fn thumbnail_data_url(png: &[u8]) -> Option<String> {
+    let (width, height, rgba) = decode_png(png).ok()?;
+    let (thumb_w, thumb_h) = fit_thumbnail(width, height, THUMBNAIL_MAX);
+    let mut out = vec![0u8; thumb_w as usize * thumb_h as usize * 4];
+    for y in 0..thumb_h as usize {
+        let src_y = (y * height as usize / thumb_h as usize).min(height as usize - 1);
+        for x in 0..thumb_w as usize {
+            let src_x = (x * width as usize / thumb_w as usize).min(width as usize - 1);
+            let src = (src_y * width as usize + src_x) * 4;
+            let dst = (y * thumb_w as usize + x) * 4;
+            out[dst..dst + 4].copy_from_slice(&rgba[src..src + 4]);
+        }
+    }
+    let encoded_png = encode_png(thumb_w, thumb_h, &out).ok()?;
+    use base64::Engine;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(encoded_png);
+    Some(format!("data:image/png;base64,{encoded}"))
+}
+
+fn fit_thumbnail(width: u32, height: u32, max: u32) -> (u32, u32) {
+    if width <= max && height <= max {
+        return (width.max(1), height.max(1));
+    }
+    let scale = max as f32 / width.max(height) as f32;
+    (
+        ((width as f32 * scale).round() as u32).max(1),
+        ((height as f32 * scale).round() as u32).max(1),
+    )
 }
 
 /// 启动 Windows 剪贴板监听（WM_CLIPBOARDUPDATE，非轮询）

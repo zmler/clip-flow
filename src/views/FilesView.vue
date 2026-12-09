@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import { open } from '@tauri-apps/plugin-dialog'
+import { revealFile } from '../api/network'
 import { useNetworkStore } from '../stores/network'
 import type { ShareOffer, TransferProgress } from '../api/network'
 
@@ -79,6 +80,15 @@ async function rejectOffer(offer: ShareOffer) {
   shareError.value = ''
   try {
     await net.rejectOffer(offer.shareId)
+  } catch (err) {
+    shareError.value = String(err)
+  }
+}
+
+async function openSavedFile(path: string) {
+  if (!path) return
+  try {
+    await revealFile(path)
   } catch (err) {
     shareError.value = String(err)
   }
@@ -164,8 +174,17 @@ async function rejectOffer(offer: ShareOffer) {
         class="inbox-item"
       >
         <div class="inbox-head">
-          <span class="mono">{{ item.name ?? '共享文件' }}</span>
-          <span class="muted mono">{{ statusLabel(item.status, item.message) }}</span>
+          <span class="mono ellipsis">{{ item.name ?? '共享文件' }}</span>
+          <span class="status-right">
+            <span class="muted mono">{{ statusLabel(item.status, item.message) }}</span>
+            <button
+              v-if="item.status === 'completed' && item.message"
+              class="btn small"
+              @click="openSavedFile(item.message ?? '')"
+            >
+              打开目录
+            </button>
+          </span>
         </div>
         <p v-if="item.message && item.status === 'completed'" class="preview">{{ item.message }}</p>
       </li>
@@ -266,5 +285,17 @@ async function rejectOffer(offer: ShareOffer) {
   height: 100%;
   background: var(--accent);
   transition: width 0.2s linear;
+}
+
+.btn.small {
+  padding: 2px 9px;
+  font-size: 11px;
+}
+
+.status-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
 }
 </style>

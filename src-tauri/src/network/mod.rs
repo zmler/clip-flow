@@ -140,6 +140,7 @@ impl NetworkManager {
         let mut devices = HashMap::new();
         for trusted in &trusted_list {
             let mut record = DeviceRecord::new(trusted.device_name.clone());
+            record.alias = trusted.alias.clone();
             record.ip = trusted.last_ip.clone();
             record.tcp_port = trusted.last_port;
             record.trusted = true;
@@ -488,6 +489,7 @@ impl NetworkManager {
                 .or_insert_with(|| TrustedDevice {
                     device_id: info.device_id.clone(),
                     device_name: info.device_name.clone(),
+                    alias: None,
                     fingerprint: fingerprint.to_string(),
                     last_ip: Some(addr.ip().to_string()),
                     last_port: Some(info.tcp_port),
@@ -594,6 +596,30 @@ impl NetworkManager {
             record.trusted = false;
         }
         self.emit_devices().await;
+        Ok(())
+    }
+
+    /// 设置设备别名（仅本地展示，不改变对端设备名）
+    pub async fn set_alias(&self, device_id: &str, alias: Option<String>) -> Result<(), String> {
+        let normalized = alias
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+
+        let list = {
+            let mut trusted = self.trusted.write().await;
+            let Some(entry) = trusted.get_mut(device_id) else {
+                return Err("该设备尚未配对，无法设置别名".to_string());
+            };
+            entry.alias = normalized.clone();
+            trusted.values().cloned().collect::<Vec<_>>()
+        };
+        device::save_trusted(&self.trust_path, &list).map_err(|err| err.to_string())?;
+
+        if let Some(record) = self.devices.write().await.get_mut(device_id) {
+            record.alias = normalized.clone();
+        }
+        self.emit_devices().await;
+        tracing::info!(device_id = %device_id, alias = ?normalized, "设备别名已更新");
         Ok(())
     }
 

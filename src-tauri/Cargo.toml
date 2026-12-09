@@ -1,6 +1,6 @@
 [package]
 name = "clipflow"
-version = "0.1.0"
+version = "0.1.1"
 description = "ClipFlow - 局域网剪贴板与文件分享工具"
 edition = "2021"
 
@@ -28,6 +28,7 @@ arboard = "3"
 clipboard-win = { version = "5", features = ["monitor"] }
 blake3 = "1"
 png = "0.17"
+base64 = "0.22"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tracing-appender = "0.2"

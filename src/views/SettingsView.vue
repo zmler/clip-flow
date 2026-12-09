@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { useNetworkStore } from '../stores/network'
 
 const net = useNetworkStore()
@@ -8,6 +8,24 @@ const targetId = ref('')
 const draft = ref('')
 const sending = ref(false)
 const sendError = ref('')
+const limitDraft = ref(net.settings.historyLimit)
+const limitSaving = ref(false)
+
+watch(
+  () => net.settings.historyLimit,
+  (limit) => {
+    limitDraft.value = limit
+  }
+)
+
+async function applyLimit() {
+  limitSaving.value = true
+  try {
+    await net.setHistoryLimit(limitDraft.value)
+  } finally {
+    limitSaving.value = false
+  }
+}
 
 const connectedDevices = computed(() => net.devices.filter((device) => device.connected))
 
@@ -92,6 +110,32 @@ async function sendTest() {
       </button>
     </div>
     <p class="hint">开关会立即生效并写入本地配置。</p>
+  </section>
+
+  <section class="card">
+    <div class="card-head">
+      <h2>历史记录</h2>
+      <span class="tag">当前 {{ net.settings.historyLimit }} 条</span>
+    </div>
+    <div class="limit-row">
+      <div class="switch-text">
+        <span class="switch-title">条数上限</span>
+        <span class="switch-desc">超出后自动删除最早记录，仅存于内存，退出即清空</span>
+      </div>
+      <div class="limit-control">
+        <input
+          v-model.number="limitDraft"
+          class="slider"
+          type="range"
+          min="10"
+          max="500"
+          step="10"
+          :disabled="limitSaving"
+          @change="applyLimit"
+        />
+        <span class="mono limit-value">{{ limitDraft }}</span>
+      </div>
+    </div>
   </section>
 
   <section class="card">
@@ -186,5 +230,33 @@ async function sendTest() {
 .switch.on .knob {
   transform: translateX(18px);
   background: #fff;
+}
+
+.limit-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 20px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--bg-elevated);
+}
+
+.limit-control {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: 0 0 220px;
+}
+
+.slider {
+  flex: 1;
+  accent-color: var(--accent);
+}
+
+.limit-value {
+  width: 34px;
+  text-align: right;
+  color: var(--text-secondary);
 }
 </style>

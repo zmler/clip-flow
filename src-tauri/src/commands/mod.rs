@@ -115,6 +115,33 @@ pub async fn copy_history_item(state: State<'_, AppState>, id: String) -> Result
 }
 
 #[tauri::command]
+pub async fn set_history_limit(
+    state: State<'_, AppState>,
+    limit: u32,
+) -> Result<SyncSettings, String> {
+    Ok(state.network.clip_sync().set_history_limit(limit))
+}
+
+#[tauri::command]
+pub async fn set_device_alias(
+    state: State<'_, AppState>,
+    device_id: String,
+    alias: Option<String>,
+) -> Result<(), String> {
+    state.network.set_alias(&device_id, alias).await
+}
+
+/// 在资源管理器中定位并选中文件
+#[tauri::command]
+pub async fn reveal_file(path: String) -> Result<(), String> {
+    std::process::Command::new("explorer")
+        .arg(format!("/select,{path}"))
+        .spawn()
+        .map(|_| ())
+        .map_err(|err| err.to_string())
+}
+
+#[tauri::command]
 pub async fn share_files(
     state: State<'_, AppState>,
     device_id: String,

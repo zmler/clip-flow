@@ -19,6 +19,9 @@ pub struct AppConfig {
     pub sync_text_enabled: bool,
     #[serde(default = "default_true")]
     pub sync_image_enabled: bool,
+    /// 会话内历史记录条数上限
+    #[serde(default = "default_history_limit")]
+    pub history_limit: u32,
 }
 
 impl AppConfig {
@@ -31,6 +34,7 @@ impl AppConfig {
             sync_enabled: true,
             sync_text_enabled: true,
             sync_image_enabled: true,
+            history_limit: 100,
         }
     }
 }
@@ -65,6 +69,10 @@ pub fn save(dir: &Path, config: &AppConfig) -> Result<(), Box<dyn std::error::Er
 
 fn default_true() -> bool {
     true
+}
+
+fn default_history_limit() -> u32 {
+    100
 }
 
 fn default_device_name() -> String {

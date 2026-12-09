@@ -19,6 +19,7 @@ export interface LocalInfo {
 export interface Device {
   deviceId: string
   deviceName: string
+  alias: string | null
   ip: string | null
   tcpPort: number | null
   online: boolean
@@ -50,6 +51,7 @@ export interface SyncSettings {
   enabled: boolean
   textEnabled: boolean
   imageEnabled: boolean
+  historyLimit: number
 }
 
 export interface ClipboardActivity {
@@ -99,6 +101,7 @@ export interface HistoryItem {
   size: number
   deviceName: string | null
   timestamp: number
+  thumbnail: string | null
 }
 
 export const getLocalInfo = () => invoke<LocalInfo>('get_local_info')
@@ -149,3 +152,11 @@ export const listHistory = () => invoke<HistoryItem[]>('list_history')
 
 export const copyHistoryItem = (id: string) =>
   invoke<void>('copy_history_item', { id })
+
+export const setHistoryLimit = (limit: number) =>
+  invoke<SyncSettings>('set_history_limit', { limit })
+
+export const setDeviceAlias = (deviceId: string, alias: string | null) =>
+  invoke<void>('set_device_alias', { deviceId, alias })
+
+export const revealFile = (path: string) => invoke<void>('reveal_file', { path })

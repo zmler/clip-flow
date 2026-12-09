@@ -26,7 +26,12 @@ export const useNetworkStore = defineStore('network', () => {
   const offers = ref<ShareOffer[]>([])
   const transfers = ref<Record<string, TransferProgress>>({})
   const shareStatuses = ref<ShareStatus[]>([])
-  const settings = ref<SyncSettings>({ enabled: true, textEnabled: true, imageEnabled: true })
+  const settings = ref<SyncSettings>({
+    enabled: true,
+    textEnabled: true,
+    imageEnabled: true,
+    historyLimit: 100
+  })
   const ready = ref(false)
 
   async function refresh() {
@@ -147,6 +152,15 @@ export const useNetworkStore = defineStore('network', () => {
     await api.copyHistoryItem(id)
   }
 
+  async function setHistoryLimit(limit: number) {
+    settings.value = await api.setHistoryLimit(limit)
+  }
+
+  async function setAlias(deviceId: string, alias: string | null) {
+    await api.setDeviceAlias(deviceId, alias)
+    devices.value = await api.listDevices()
+  }
+
   function setDropped(paths: string[]) {
     droppedPaths.value = paths
   }
@@ -179,6 +193,8 @@ export const useNetworkStore = defineStore('network', () => {
     acceptOffer,
     rejectOffer,
     copyHistory,
+    setHistoryLimit,
+    setAlias,
     setDropped
   }
 })
