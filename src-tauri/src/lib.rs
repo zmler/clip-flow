@@ -22,6 +22,7 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             let log_dir = app::logging::init(app.handle())?;
+            app::proxy::use_direct_if_proxy_unreachable();
             tracing::info!(
                 version = env!("CARGO_PKG_VERSION"),
                 log_dir = %log_dir.display(),

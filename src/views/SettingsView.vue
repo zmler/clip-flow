@@ -104,7 +104,7 @@ async function checkUpdate() {
     await update.downloadAndInstall()
     updateStatus.value = '更新已安装，请重启 ClipFlow 生效'
   } catch (err) {
-    updateStatus.value = `检查更新失败：${String(err)}`
+    updateStatus.value = `检查更新失败：${String(err)}。请检查网络或代理设置后重试`
   } finally {
     checkingUpdate.value = false
   }
@@ -229,7 +229,7 @@ function testDeviceName(deviceId: string, deviceName: string) {
   <section class="card">
     <div class="card-head">
       <h2>系统与更新</h2>
-      <span class="tag">v1.0.0</span>
+      <span class="tag">v1.0.1</span>
     </div>
 
     <div class="switch-row">
