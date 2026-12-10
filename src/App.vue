@@ -68,7 +68,7 @@ onMounted(async () => {
           <span class="status-dot" :class="{ paused: !network.settings.enabled }" />
           <span>{{ network.settings.enabled ? '同步已开启' : '同步已暂停' }}</span>
         </button>
-        <span class="version mono">v1.0.2</span>
+        <span class="version mono">v1.0.3</span>
       </div>
     </aside>
 
