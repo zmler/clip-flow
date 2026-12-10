@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import { open } from '@tauri-apps/plugin-dialog'
-import { revealFile } from '../api/network'
+import { deviceLabel, revealFile } from '../api/network'
 import { useNetworkStore } from '../stores/network'
 import type { ShareOffer, TransferProgress } from '../api/network'
 
@@ -46,7 +46,7 @@ function statusLabel(status: string, message: string | null) {
 
 function offerDeviceName(offer: ShareOffer) {
   const device = net.devices.find((entry) => entry.deviceId === offer.deviceId)
-  return device?.alias || offer.deviceName
+  return deviceLabel(device, offer.deviceName)
 }
 
 async function pickFiles() {
@@ -62,7 +62,7 @@ async function shareNow() {
   shareError.value = ''
   try {
     const device = net.devices.find((item) => item.deviceId === shareTargetId.value)
-    await net.share(shareTargetId.value, device?.deviceName ?? '设备', pendingPaths.value)
+    await net.share(shareTargetId.value, deviceLabel(device), pendingPaths.value)
     net.setDropped([])
   } catch (err) {
     shareError.value = String(err)
@@ -132,7 +132,7 @@ async function openSavedFile(path: string) {
       <select v-model="shareTargetId" class="input" :disabled="!connectedDevices.length">
         <option v-if="!connectedDevices.length" value="">暂无已连接设备</option>
         <option v-for="device in connectedDevices" :key="device.deviceId" :value="device.deviceId">
-          {{ device.deviceName }}
+          {{ deviceLabel(device) }}
         </option>
       </select>
       <button

@@ -8,6 +8,7 @@ import {
 import { check } from '@tauri-apps/plugin-updater'
 import { isPermissionGranted, requestPermission } from '@tauri-apps/plugin-notification'
 import { useNetworkStore } from '../stores/network'
+import { deviceLabel } from '../api/network'
 
 const net = useNetworkStore()
 
@@ -137,7 +138,7 @@ async function sendTest() {
 
 function testDeviceName(deviceId: string, deviceName: string) {
   const device = net.devices.find((entry) => entry.deviceId === deviceId)
-  return device?.alias || deviceName
+  return deviceLabel(device, deviceName)
 }
 </script>
 
@@ -229,7 +230,7 @@ function testDeviceName(deviceId: string, deviceName: string) {
   <section class="card">
     <div class="card-head">
       <h2>系统与更新</h2>
-      <span class="tag">v1.0.3</span>
+      <span class="tag">v1.0.4</span>
     </div>
 
     <div class="switch-row">
@@ -286,7 +287,7 @@ function testDeviceName(deviceId: string, deviceName: string) {
       <select v-model="targetId" class="input" :disabled="!connectedDevices.length">
         <option v-if="!connectedDevices.length" value="">暂无已连接设备</option>
         <option v-for="device in connectedDevices" :key="device.deviceId" :value="device.deviceId">
-          {{ device.deviceName }}
+          {{ deviceLabel(device) }}
         </option>
       </select>
       <input v-model="draft" class="input" placeholder="测试消息内容" @keyup.enter="sendTest" />

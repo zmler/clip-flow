@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import { useNetworkStore } from '../stores/network'
+import { deviceLabel } from '../api/network'
 import type { Device, PendingPairing } from '../api/network'
 
 const net = useNetworkStore()
@@ -83,7 +84,7 @@ async function rejectPairing(item: PendingPairing) {
 }
 
 async function removeTrusted(device: Device) {
-  if (!window.confirm(`确认移除与「${device.deviceName}」的配对？移除后将拒绝其同步。`)) return
+  if (!window.confirm(`确认移除与「${deviceLabel(device)}」的配对？移除后将拒绝其同步。`)) return
   connectError.value = ''
   try {
     await net.removeTrusted(device.deviceId)
@@ -192,7 +193,7 @@ async function editAlias(device: Device) {
         <span class="status-dot" :class="{ offline: !device.connected }" />
         <div class="device-main">
           <div class="device-title">
-            <span>{{ device.alias || device.deviceName }}</span>
+            <span>{{ deviceLabel(device) }}</span>
             <span v-if="device.alias" class="tag small">{{ device.deviceName }}</span>
             <span class="tag small accent">{{ device.connected ? '已连接' : '离线' }}</span>
           </div>
@@ -230,7 +231,7 @@ async function editAlias(device: Device) {
         <span class="status-dot" :class="{ offline: !device.online }" />
         <div class="device-main">
           <div class="device-title">
-            <span>{{ device.deviceName }}</span>
+            <span>{{ deviceLabel(device) }}</span>
             <span class="tag small">{{ sourceLabel(device.source) }}</span>
             <span class="tag small">未配对</span>
           </div>

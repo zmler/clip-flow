@@ -29,6 +29,14 @@ export interface Device {
   remoteAddr: string | null
 }
 
+/** 设备显示名：优先使用用户设置的别名，统一在此处映射 */
+export function deviceLabel(
+  device?: Pick<Device, 'alias' | 'deviceName'> | null,
+  fallback?: string | null
+): string {
+  return device?.alias?.trim() || device?.deviceName || fallback?.trim() || '设备'
+}
+
 export interface PendingPairing {
   deviceId: string
   deviceName: string

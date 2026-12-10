@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ref } from 'vue'
 import { useNetworkStore } from '../stores/network'
+import { deviceLabel } from '../api/network'
 import type { HistoryItem } from '../api/network'
 
 const net = useNetworkStore()
@@ -22,7 +23,7 @@ function formatSize(bytes: number) {
 function displayDevice(item: HistoryItem) {
   if (!item.deviceId) return item.deviceName ?? '设备'
   const device = net.devices.find((entry) => entry.deviceId === item.deviceId)
-  return device?.alias || device?.deviceName || item.deviceName || '设备'
+  return deviceLabel(device, item.deviceName)
 }
 
 async function copyItem(item: HistoryItem) {
