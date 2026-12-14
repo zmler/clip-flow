@@ -81,9 +81,14 @@ export const useNetworkStore = defineStore('network', () => {
       transfers.value = { ...transfers.value, [key]: event.payload }
     })
     await listen<ShareStatus>('share-status', (event) => {
-      shareStatuses.value.unshift(event.payload)
-      shareStatuses.value = shareStatuses.value.slice(0, 20)
       const key = event.payload.shareId + ':' + (event.payload.fileId ?? '')
+      // 同一文件的状态就地更新，避免「接收中」与「已保存」等旧状态同时残留
+      shareStatuses.value = [
+        event.payload,
+        ...shareStatuses.value.filter(
+          (item) => item.shareId + ':' + (item.fileId ?? '') !== key
+        )
+      ].slice(0, 20)
       if (
         event.payload.status === 'completed' ||
         event.payload.status === 'sent' ||

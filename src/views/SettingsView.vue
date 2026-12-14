@@ -306,7 +306,7 @@ function testDeviceName(deviceId: string, deviceName: string) {
   <section class="card">
     <div class="card-head">
       <h2>系统与更新</h2>
-      <span class="tag">v1.0.5</span>
+      <span class="tag">v1.0.6</span>
     </div>
 
     <div class="switch-row">
