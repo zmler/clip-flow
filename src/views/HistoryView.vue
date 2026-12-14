@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref } from 'vue'
 import { useNetworkStore } from '../stores/network'
-import { deviceLabel } from '../api/network'
+import { deviceLabel, formatSize } from '../api/network'
 import type { HistoryItem } from '../api/network'
 
 const net = useNetworkStore()
@@ -12,12 +12,6 @@ let copiedTimer: number | undefined
 
 function formatTime(timestamp: number) {
   return new Date(timestamp).toLocaleTimeString('zh-CN', { hour12: false })
-}
-
-function formatSize(bytes: number) {
-  if (bytes >= 1024 * 1024) return (bytes / 1024 / 1024).toFixed(1) + ' MB'
-  if (bytes >= 1024) return (bytes / 1024).toFixed(1) + ' KB'
-  return bytes + ' B'
 }
 
 function displayDevice(item: HistoryItem) {

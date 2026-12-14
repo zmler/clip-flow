@@ -9,9 +9,10 @@ import { check } from '@tauri-apps/plugin-updater'
 import { isPermissionGranted, requestPermission } from '@tauri-apps/plugin-notification'
 import { open } from '@tauri-apps/plugin-dialog'
 import { useNetworkStore } from '../stores/network'
-import { deviceLabel } from '../api/network'
+import { deviceLabel, formatSize } from '../api/network'
 
 const net = useNetworkStore()
+const appVersion = __APP_VERSION__
 
 const targetId = ref('')
 const draft = ref('')
@@ -92,13 +93,6 @@ async function toggleAutostart() {
   } finally {
     autostartBusy.value = false
   }
-}
-
-function formatSize(bytes: number) {
-  if (bytes >= 1024 * 1024 * 1024) return (bytes / 1024 / 1024 / 1024).toFixed(2) + ' GB'
-  if (bytes >= 1024 * 1024) return (bytes / 1024 / 1024).toFixed(1) + ' MB'
-  if (bytes >= 1024) return (bytes / 1024).toFixed(1) + ' KB'
-  return bytes + ' B'
 }
 
 async function pickSaveDir() {
@@ -306,7 +300,7 @@ function testDeviceName(deviceId: string, deviceName: string) {
   <section class="card">
     <div class="card-head">
       <h2>系统与更新</h2>
-      <span class="tag">v1.0.6</span>
+      <span class="tag">v{{ appVersion }}</span>
     </div>
 
     <div class="switch-row">

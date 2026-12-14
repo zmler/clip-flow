@@ -37,6 +37,23 @@ export function deviceLabel(
   return device?.alias?.trim() || device?.deviceName || fallback?.trim() || '设备'
 }
 
+/** 默认 TCP 端口，与 Rust 端 storage::DEFAULT_TCP_PORT 保持一致 */
+export const DEFAULT_TCP_PORT = 38671
+
+/** 字节数格式化，用于文件大小、缓存大小等展示 */
+export function formatSize(bytes: number) {
+  if (bytes >= 1024 * 1024 * 1024) return (bytes / 1024 / 1024 / 1024).toFixed(2) + ' GB'
+  if (bytes >= 1024 * 1024) return (bytes / 1024 / 1024).toFixed(1) + ' MB'
+  if (bytes >= 1024) return (bytes / 1024).toFixed(1) + ' KB'
+  return bytes + ' B'
+}
+
+/** 传输速率格式化 */
+export function formatSpeed(bytesPerSecond: number) {
+  if (!bytesPerSecond || bytesPerSecond < 1) return '—'
+  return formatSize(Math.round(bytesPerSecond)) + '/s'
+}
+
 export interface PendingPairing {
   deviceId: string
   deviceName: string

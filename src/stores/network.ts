@@ -15,6 +15,9 @@ import type {
   TransferProgress
 } from '../api/network'
 
+/** 传输条目：在进度事件基础上附加实时速率（字节/秒） */
+export type TransferView = TransferProgress & { speed: number }
+
 export const useNetworkStore = defineStore('network', () => {
   const local = ref<LocalInfo | null>(null)
   const devices = ref<Device[]>([])
@@ -24,7 +27,9 @@ export const useNetworkStore = defineStore('network', () => {
   const history = ref<HistoryItem[]>([])
   const droppedPaths = ref<string[]>([])
   const offers = ref<ShareOffer[]>([])
-  const transfers = ref<Record<string, TransferProgress>>({})
+  const transfers = ref<Record<string, TransferView>>({})
+  /** 每个文件的上一帧进度采样，用于计算速率 */
+  const transferSamples = new Map<string, { bytes: number; at: number }>()
   const shareStatuses = ref<ShareStatus[]>([])
   const settings = ref<SyncSettings>({
     enabled: true,
@@ -78,7 +83,20 @@ export const useNetworkStore = defineStore('network', () => {
     })
     await listen<TransferProgress>('transfer-progress', (event) => {
       const key = event.payload.shareId + ':' + event.payload.fileId
-      transfers.value = { ...transfers.value, [key]: event.payload }
+      const now = performance.now()
+      const sample = transferSamples.get(key)
+      const previous = transfers.value[key]
+      let speed = previous?.speed ?? 0
+      if (sample) {
+        const seconds = (now - sample.at) / 1000
+        if (seconds > 0) {
+          const instant = Math.max(0, event.payload.received - sample.bytes) / seconds
+          // 进度约每 1 MiB 上报一次，做轻度平滑避免数字频繁跳动
+          speed = previous ? previous.speed * 0.5 + instant * 0.5 : instant
+        }
+      }
+      transferSamples.set(key, { bytes: event.payload.received, at: now })
+      transfers.value = { ...transfers.value, [key]: { ...event.payload, speed } }
     })
     await listen<ShareStatus>('share-status', (event) => {
       const key = event.payload.shareId + ':' + (event.payload.fileId ?? '')
@@ -98,6 +116,7 @@ export const useNetworkStore = defineStore('network', () => {
         const next = { ...transfers.value }
         delete next[key]
         transfers.value = next
+        transferSamples.delete(key)
       }
     })
     await refresh()

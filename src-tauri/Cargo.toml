@@ -1,6 +1,7 @@
 [package]
 name = "clipflow"
-version = "1.0.6"
+# 应用版本号统一由 package.json 管理（tauri.conf.json 读取该文件），此处仅占位
+version = "0.0.0"
 description = "ClipFlow - 局域网剪贴板与文件分享工具"
 edition = "2021"
 

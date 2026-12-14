@@ -32,7 +32,7 @@ pub fn run() {
             let log_dir = app::logging::init(app.handle())?;
             app::proxy::use_direct_if_proxy_unreachable();
             tracing::info!(
-                version = env!("CARGO_PKG_VERSION"),
+                version = %app.package_info().version,
                 log_dir = %log_dir.display(),
                 "ClipFlow 启动"
             );

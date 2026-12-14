@@ -1,13 +1,13 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import { useNetworkStore } from '../stores/network'
-import { deviceLabel } from '../api/network'
+import { deviceLabel, DEFAULT_TCP_PORT } from '../api/network'
 import type { Device, PendingPairing } from '../api/network'
 
 const net = useNetworkStore()
 
 const manualIp = ref('')
-const manualPort = ref(38671)
+const manualPort = ref(DEFAULT_TCP_PORT)
 const connecting = ref(false)
 const connectError = ref('')
 
@@ -39,7 +39,7 @@ async function manualConnect() {
   connecting.value = true
   connectError.value = ''
   try {
-    await net.connect(ip, Number(manualPort.value) || 38671)
+    await net.connect(ip, Number(manualPort.value) || DEFAULT_TCP_PORT)
   } catch (err) {
     connectError.value = String(err)
   } finally {
@@ -272,7 +272,7 @@ async function editAlias(device: Device) {
       </button>
     </div>
     <p class="hint">
-      默认端口 {{ net.local?.tcpPort ?? 38671 }}；连接后若对方未配对，将弹出配对确认。
+      默认端口 {{ net.local?.tcpPort ?? DEFAULT_TCP_PORT }}；连接后若对方未配对，将弹出配对确认。
     </p>
   </section>
 </template>

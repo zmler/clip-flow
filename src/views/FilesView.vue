@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import { open } from '@tauri-apps/plugin-dialog'
-import { deviceLabel, revealFile } from '../api/network'
+import { deviceLabel, formatSize, formatSpeed, revealFile } from '../api/network'
 import { useNetworkStore } from '../stores/network'
-import type { ShareOffer, TransferProgress } from '../api/network'
+import type { TransferView } from '../stores/network'
+import type { ShareOffer } from '../api/network'
 
 const net = useNetworkStore()
 
@@ -19,18 +20,11 @@ if (connectedDevices.value.length) {
   shareTargetId.value = connectedDevices.value[0].deviceId
 }
 
-function formatSize(bytes: number) {
-  if (bytes >= 1024 * 1024 * 1024) return (bytes / 1024 / 1024 / 1024).toFixed(2) + ' GB'
-  if (bytes >= 1024 * 1024) return (bytes / 1024 / 1024).toFixed(1) + ' MB'
-  if (bytes >= 1024) return (bytes / 1024).toFixed(1) + ' KB'
-  return bytes + ' B'
-}
-
 function fileName(path: string) {
   return path.split(/[\\/]/).pop() ?? path
 }
 
-function percent(item: TransferProgress) {
+function percent(item: TransferView) {
   if (!item.total) return 0
   return Math.min(100, Math.round((item.received / item.total) * 100))
 }
@@ -92,7 +86,7 @@ async function rejectOffer(offer: ShareOffer) {
   }
 }
 
-async function cancelTransfer(item: TransferProgress) {
+async function cancelTransfer(item: TransferView) {
   shareError.value = ''
   try {
     await net.cancelTransfer(item.shareId, item.fileId)
@@ -181,6 +175,7 @@ async function openSavedFile(path: string) {
         <div class="inbox-head">
           <span class="mono ellipsis">{{ item.name }}</span>
           <span class="status-right">
+            <span class="muted mono">{{ formatSpeed(item.speed) }}</span>
             <span class="muted mono">{{ percent(item) }}%</span>
             <button class="btn small ghost" @click="cancelTransfer(item)">取消</button>
           </span>

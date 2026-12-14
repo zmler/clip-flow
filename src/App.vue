@@ -9,6 +9,7 @@ import HistoryView from './views/HistoryView.vue'
 import SettingsView from './views/SettingsView.vue'
 
 const network = useNetworkStore()
+const appVersion = __APP_VERSION__
 
 const active = ref<'home' | 'files' | 'history' | 'settings'>('home')
 const tabs = [
@@ -68,7 +69,7 @@ onMounted(async () => {
           <span class="status-dot" :class="{ paused: !network.settings.enabled }" />
           <span>{{ network.settings.enabled ? '同步已开启' : '同步已暂停' }}</span>
         </button>
-        <span class="version mono">v1.0.6</span>
+        <span class="version mono">v{{ appVersion }}</span>
       </div>
     </aside>
 
