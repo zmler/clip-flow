@@ -7,6 +7,7 @@ import {
 } from '@tauri-apps/plugin-autostart'
 import { check } from '@tauri-apps/plugin-updater'
 import { isPermissionGranted, requestPermission } from '@tauri-apps/plugin-notification'
+import { open } from '@tauri-apps/plugin-dialog'
 import { useNetworkStore } from '../stores/network'
 import { deviceLabel } from '../api/network'
 
@@ -23,6 +24,8 @@ const autostartEnabled = ref(false)
 const autostartBusy = ref(false)
 const updateStatus = ref('')
 const checkingUpdate = ref(false)
+const cacheStatus = ref('')
+const clearingCache = ref(false)
 
 onMounted(async () => {
   try {
@@ -88,6 +91,47 @@ async function toggleAutostart() {
     }
   } finally {
     autostartBusy.value = false
+  }
+}
+
+function formatSize(bytes: number) {
+  if (bytes >= 1024 * 1024 * 1024) return (bytes / 1024 / 1024 / 1024).toFixed(2) + ' GB'
+  if (bytes >= 1024 * 1024) return (bytes / 1024 / 1024).toFixed(1) + ' MB'
+  if (bytes >= 1024) return (bytes / 1024).toFixed(1) + ' KB'
+  return bytes + ' B'
+}
+
+async function pickSaveDir() {
+  settingsError.value = ''
+  const dir = await open({ directory: true })
+  if (!dir || Array.isArray(dir)) return
+  try {
+    await net.setDefaultSaveDir(dir)
+  } catch (err) {
+    settingsError.value = `设置默认保存位置失败：${String(err)}`
+  }
+}
+
+async function clearSaveDir() {
+  settingsError.value = ''
+  try {
+    await net.setDefaultSaveDir(null)
+  } catch (err) {
+    settingsError.value = `清除默认保存位置失败：${String(err)}`
+  }
+}
+
+async function clearCache() {
+  settingsError.value = ''
+  cacheStatus.value = ''
+  clearingCache.value = true
+  try {
+    const freed = await net.clearCache()
+    cacheStatus.value = freed ? `已释放 ${formatSize(freed)} 临时空间` : '没有需要清理的缓存'
+  } catch (err) {
+    settingsError.value = `清理缓存失败：${String(err)}`
+  } finally {
+    clearingCache.value = false
   }
 }
 
@@ -229,8 +273,40 @@ function testDeviceName(deviceId: string, deviceName: string) {
 
   <section class="card">
     <div class="card-head">
+      <h2>文件接收</h2>
+      <span class="tag" :class="{ live: !!net.defaultSaveDir }">
+        {{ net.defaultSaveDir ? '自动保存已开启' : '需手动确认' }}
+      </span>
+    </div>
+
+    <div class="switch-row">
+      <div class="switch-text">
+        <span class="switch-title">默认保存位置</span>
+        <span class="switch-desc ellipsis">
+          {{ net.defaultSaveDir || '未设置：收到文件后需手动选择保存目录' }}
+        </span>
+      </div>
+      <div class="row-actions">
+        <button class="btn" @click="pickSaveDir">选择目录</button>
+        <button v-if="net.defaultSaveDir" class="btn ghost" @click="clearSaveDir">清除</button>
+      </div>
+    </div>
+
+    <div class="switch-row">
+      <div class="switch-text">
+        <span class="switch-title">传输缓存</span>
+        <span class="switch-desc">{{ cacheStatus || '中断或失败的传输会留下临时文件，可安全清理' }}</span>
+      </div>
+      <button class="btn" :disabled="clearingCache" @click="clearCache">
+        {{ clearingCache ? '清理中…' : '清理缓存' }}
+      </button>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="card-head">
       <h2>系统与更新</h2>
-      <span class="tag">v1.0.4</span>
+      <span class="tag">v1.0.5</span>
     </div>
 
     <div class="switch-row">
@@ -398,5 +474,11 @@ function testDeviceName(deviceId: string, deviceName: string) {
   width: 34px;
   text-align: right;
   color: var(--text-secondary);
+}
+
+.row-actions {
+  display: flex;
+  gap: 8px;
+  flex-shrink: 0;
 }
 </style>

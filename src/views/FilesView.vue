@@ -37,6 +37,7 @@ function percent(item: TransferProgress) {
 
 function statusLabel(status: string, message: string | null) {
   if (status === 'downloading') return '接收中'
+  if (status === 'sent') return '已发送'
   if (status === 'completed') return '已保存'
   if (status === 'failed') return '失败'
   if (status === 'rejected') return '已被拒绝'
@@ -150,7 +151,7 @@ async function openSavedFile(path: string) {
   <section class="card">
     <div class="card-head">
       <h2>待接收</h2>
-      <span class="tag">确认后才会传输</span>
+      <span class="tag">{{ net.defaultSaveDir ? '自动保存已开启' : '确认后才会传输' }}</span>
     </div>
 
     <div v-if="net.offers.length" class="offers">
@@ -170,6 +171,9 @@ async function openSavedFile(path: string) {
         </ul>
       </div>
     </div>
+    <p v-if="net.defaultSaveDir" class="hint">
+      已设置默认保存位置，收到的文件会自动保存到 {{ net.defaultSaveDir }}（可在设置中修改）。
+    </p>
     <p v-else class="hint">文件不会自动保存；对方确认并选择目录后才开始传输。</p>
 
     <ul v-if="progressList.length" class="inbox">

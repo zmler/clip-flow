@@ -33,6 +33,7 @@ export const useNetworkStore = defineStore('network', () => {
     historyLimit: 100
   })
   const notifyEnabled = ref(true)
+  const defaultSaveDir = ref<string | null>(null)
   const ready = ref(false)
 
   async function refresh() {
@@ -43,6 +44,7 @@ export const useNetworkStore = defineStore('network', () => {
     history.value = await api.listHistory()
     settings.value = await api.getSyncSettings()
     notifyEnabled.value = await api.getNotifyEnabled()
+    defaultSaveDir.value = await api.getDefaultSaveDir()
   }
 
   async function init() {
@@ -84,6 +86,7 @@ export const useNetworkStore = defineStore('network', () => {
       const key = event.payload.shareId + ':' + (event.payload.fileId ?? '')
       if (
         event.payload.status === 'completed' ||
+        event.payload.status === 'sent' ||
         event.payload.status === 'failed' ||
         event.payload.status === 'cancelled'
       ) {
@@ -168,6 +171,14 @@ export const useNetworkStore = defineStore('network', () => {
     notifyEnabled.value = await api.setNotifyEnabled(enabled)
   }
 
+  async function setDefaultSaveDir(dir: string | null) {
+    defaultSaveDir.value = await api.setDefaultSaveDir(dir)
+  }
+
+  async function clearCache() {
+    return api.clearTransferCache()
+  }
+
   async function copyHistory(id: string) {
     await api.copyHistoryItem(id)
   }
@@ -198,6 +209,7 @@ export const useNetworkStore = defineStore('network', () => {
     shareStatuses,
     settings,
     notifyEnabled,
+    defaultSaveDir,
     ready,
     init,
     refresh,
@@ -215,6 +227,8 @@ export const useNetworkStore = defineStore('network', () => {
     rejectOffer,
     cancelTransfer,
     setNotify,
+    setDefaultSaveDir,
+    clearCache,
     copyHistory,
     setHistoryLimit,
     setAlias,

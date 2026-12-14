@@ -273,7 +273,12 @@ pub async fn handle_connection<S>(
                         ) {
                             manager
                                 .sharing()
-                                .handle_offer(&device.device_id, &device.device_name, payload)
+                                .handle_offer(
+                                    manager.clone(),
+                                    &device.device_id,
+                                    &device.device_name,
+                                    payload,
+                                )
                                 .await;
                         } else if !paired {
                             tracing::debug!("未配对连接的共享清单已忽略");

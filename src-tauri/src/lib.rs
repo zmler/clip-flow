@@ -100,6 +100,9 @@ pub fn run() {
             commands::accept_share,
             commands::reject_share,
             commands::cancel_share,
+            commands::get_default_save_dir,
+            commands::set_default_save_dir,
+            commands::clear_transfer_cache,
             commands::get_notify_enabled,
             commands::set_notify_enabled
         ])

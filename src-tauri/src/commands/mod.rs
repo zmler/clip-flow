@@ -200,6 +200,28 @@ pub async fn cancel_share(
 }
 
 #[tauri::command]
+pub async fn get_default_save_dir(state: State<'_, AppState>) -> Result<Option<String>, String> {
+    Ok(state.network.clip_sync().default_save_dir())
+}
+
+#[tauri::command]
+pub async fn set_default_save_dir(
+    state: State<'_, AppState>,
+    dir: Option<String>,
+) -> Result<Option<String>, String> {
+    state.network.clip_sync().set_default_save_dir(dir)
+}
+
+/// 清理接收传输留下的临时缓存文件，返回释放的字节数
+#[tauri::command]
+pub async fn clear_transfer_cache(state: State<'_, AppState>) -> Result<u64, String> {
+    let sharing = state.sharing.clone();
+    tauri::async_runtime::spawn_blocking(move || sharing.clear_cache())
+        .await
+        .map_err(|err| err.to_string())
+}
+
+#[tauri::command]
 pub async fn get_notify_enabled(state: State<'_, AppState>) -> Result<bool, String> {
     Ok(state.network.clip_sync().notify_enabled())
 }

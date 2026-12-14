@@ -25,6 +25,9 @@ pub struct AppConfig {
     /// 收到同步内容时是否发送系统通知
     #[serde(default = "default_true")]
     pub notify_enabled: bool,
+    /// 默认保存位置：设置后接收文件自动保存到该目录，无需手动确认
+    #[serde(default)]
+    pub default_save_dir: Option<String>,
 }
 
 impl AppConfig {
@@ -39,6 +42,7 @@ impl AppConfig {
             sync_image_enabled: true,
             history_limit: 100,
             notify_enabled: true,
+            default_save_dir: None,
         }
     }
 }

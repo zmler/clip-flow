@@ -207,6 +207,33 @@ impl ClipSync {
         self.config.lock().unwrap().notify_enabled
     }
 
+    pub fn default_save_dir(&self) -> Option<String> {
+        self.config.lock().unwrap().default_save_dir.clone()
+    }
+
+    /// 设置默认保存位置并持久化；传入空值时关闭自动保存
+    pub fn set_default_save_dir(&self, dir: Option<String>) -> Result<Option<String>, String> {
+        let normalized = dir
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        if let Some(path) = &normalized {
+            let metadata = std::fs::metadata(path).map_err(|err| format!("目录不可用：{err}"))?;
+            if !metadata.is_dir() {
+                return Err("请选择文件夹作为默认保存位置".to_string());
+            }
+        }
+        let snapshot = {
+            let mut config = self.config.lock().unwrap();
+            config.default_save_dir = normalized.clone();
+            config.clone()
+        };
+        if let Err(err) = storage::save(&self.config_dir, &snapshot) {
+            tracing::warn!(error = %err, "默认保存位置写入失败");
+        }
+        tracing::info!(dir = ?normalized, "默认保存位置已更新");
+        Ok(normalized)
+    }
+
     /// 更新系统通知开关并持久化
     pub fn set_notify_enabled(&self, enabled: bool) -> bool {
         let snapshot = {

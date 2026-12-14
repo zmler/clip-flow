@@ -162,6 +162,14 @@ export const cancelShare = (shareId: string, fileId?: string) =>
 
 export const getNotifyEnabled = () => invoke<boolean>('get_notify_enabled')
 
+export const getDefaultSaveDir = () => invoke<string | null>('get_default_save_dir')
+
+export const setDefaultSaveDir = (dir: string | null) =>
+  invoke<string | null>('set_default_save_dir', { dir })
+
+/** 清理接收传输残留的临时文件，返回释放的字节数 */
+export const clearTransferCache = () => invoke<number>('clear_transfer_cache')
+
 export const setNotifyEnabled = (enabled: boolean) =>
   invoke<boolean>('set_notify_enabled', { enabled })
 

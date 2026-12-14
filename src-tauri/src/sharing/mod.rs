@@ -129,6 +129,36 @@ impl Sharing {
         }
     }
 
+    /// 清理传输缓存：删除临时目录中不属于进行中传输的残留文件，返回释放的字节数
+    pub fn clear_cache(&self) -> u64 {
+        let root = std::env::temp_dir().join("clipflow-recv");
+        let active: HashSet<String> = self
+            .downloads
+            .lock()
+            .unwrap()
+            .keys()
+            .map(|(share_id, _)| share_id.clone())
+            .collect();
+        let entries = match std::fs::read_dir(&root) {
+            Ok(entries) => entries,
+            Err(_) => return 0,
+        };
+
+        let mut freed = 0u64;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() || active.contains(&entry.file_name().to_string_lossy().to_string()) {
+                continue;
+            }
+            freed += dir_size(&path);
+            if let Err(err) = std::fs::remove_dir_all(&path) {
+                tracing::warn!(path = %path.display(), error = %err, "清理传输缓存失败");
+            }
+        }
+        tracing::info!(bytes = freed, "传输缓存已清理");
+        freed
+    }
+
     fn emit_progress(&self, share_id: &str, file_id: &str, name: &str, received: u64, total: u64) {
         let event = TransferProgressEvent {
             share_id: share_id.to_string(),
@@ -460,6 +490,7 @@ impl Sharing {
 
     pub async fn handle_offer(
         &self,
+        network: Arc<NetworkManager>,
         from_device_id: &str,
         from_device_name: &str,
         payload: ShareOfferPayload,
@@ -490,6 +521,27 @@ impl Sharing {
             "收到共享清单（需用户确认后才传输）"
         );
         self.emit_offers();
+
+        // 已设置默认保存位置时自动接收，无需用户再确认目录
+        if let Some(dir) = self.clip_sync.default_save_dir() {
+            let file_ids: Vec<String> = payload.files.iter().map(|file| file.file_id.clone()).collect();
+            match self
+                .accept_share(network, &payload.share_id, file_ids, dir)
+                .await
+            {
+                Ok(()) => tracing::info!(share_id = %payload.share_id, "已按默认保存位置自动接收"),
+                Err(err) => {
+                    tracing::warn!(share_id = %payload.share_id, error = %err, "自动接收失败，保留待确认清单");
+                    self.emit_status(
+                        &payload.share_id,
+                        None,
+                        None,
+                        "failed",
+                        Some(format!("自动保存失败：{err}")),
+                    );
+                }
+            }
+        }
     }
 
     pub async fn handle_accept(
@@ -643,6 +695,7 @@ impl Sharing {
                 Some("传输大小不一致".to_string()),
             );
             let _ = std::fs::remove_file(&state.temp_path);
+            self.finish_share_if_done(&payload.share_id);
             return;
         }
 
@@ -665,6 +718,7 @@ impl Sharing {
             let _ = network
                 .send_json(from_device_id, MSG_ERROR, &error)
                 .await;
+            self.finish_share_if_done(&payload.share_id);
             return;
         }
 
@@ -673,7 +727,7 @@ impl Sharing {
         let moved = tauri::async_runtime::spawn_blocking({
             let temp_path = temp_path.clone();
             let final_path = final_path.clone();
-            move || std::fs::rename(&temp_path, &final_path)
+            move || move_file(&temp_path, &final_path)
         })
         .await
         .unwrap_or_else(|err| Err(std::io::Error::new(std::io::ErrorKind::Other, err)));
@@ -693,6 +747,7 @@ impl Sharing {
             }
             Err(err) => {
                 tracing::warn!(error = %err, "保存文件失败");
+                let _ = std::fs::remove_file(&temp_path);
                 self.emit_status(
                     &payload.share_id,
                     Some(payload.file_id.clone()),
@@ -700,21 +755,27 @@ impl Sharing {
                     "failed",
                     Some(format!("保存失败：{err}")),
                 );
+                self.finish_share_if_done(&payload.share_id);
                 return;
             }
         }
 
         // 当前共享的所有文件都完成后清理清单
+        self.finish_share_if_done(&payload.share_id);
+    }
+
+    /// 该共享的所有文件都已结束时清理清单与取消标记
+    fn finish_share_if_done(&self, share_id: &str) {
         let share_done = {
             let downloads = self.downloads.lock().unwrap();
-            !downloads.keys().any(|(share_id, _)| share_id == &payload.share_id)
+            !downloads.keys().any(|(sid, _)| sid == share_id)
         };
         if share_done {
-            self.incoming.lock().unwrap().remove(&payload.share_id);
+            self.incoming.lock().unwrap().remove(share_id);
             self.cancelled
                 .lock()
                 .unwrap()
-                .retain(|(share_id, _)| share_id != &payload.share_id);
+                .retain(|(sid, _)| sid != share_id);
             self.emit_offers();
         }
     }
@@ -822,18 +883,30 @@ async fn stream_file(
     }
 
     let complete = TransferCompletePayload {
-        share_id,
-        file_id: file.meta.file_id,
+        share_id: share_id.clone(),
+        file_id: file.meta.file_id.clone(),
         size: file.meta.size,
-        hash: file.meta.hash,
+        hash: file.meta.hash.clone(),
     };
-    if let Err(err) = manager
+    match manager
         .send_json(&device_id, MSG_TRANSFER_COMPLETE, &complete)
         .await
     {
-        tracing::warn!(error = %err, "发送传输完成通知失败");
+        Ok(()) => {
+            // 发送端收尾：告知界面该文件已发送完毕，避免进度条目一直停留在传输中
+            sharing.emit_status(
+                &share_id,
+                Some(file.meta.file_id.clone()),
+                Some(file.meta.name.clone()),
+                "sent",
+                None,
+            );
+            tracing::info!(file = %file.meta.name, bytes = offset, "共享文件发送完成");
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "发送传输完成通知失败");
+        }
     }
-    tracing::info!(file = %file.meta.name, bytes = offset, "共享文件发送完成");
 }
 
 async fn hash_file(path: PathBuf) -> Result<(u64, String), String> {
@@ -854,6 +927,37 @@ async fn hash_file(path: PathBuf) -> Result<(u64, String), String> {
     })
     .await
     .map_err(|err| err.to_string())?
+}
+
+/// 统计目录（含子项）占用字节数
+fn dir_size(path: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        let meta = match entry.metadata() {
+            Ok(meta) => meta,
+            Err(_) => continue,
+        };
+        if meta.is_dir() {
+            total += dir_size(&entry.path());
+        } else {
+            total += meta.len();
+        }
+    }
+    total
+}
+
+/// 将临时文件移动到目标路径；临时目录与保存目录不在同一磁盘卷时，
+/// rename 会失败（Windows 错误 17），改为复制后删除临时文件。
+fn move_file(temp_path: &Path, target: &Path) -> std::io::Result<()> {
+    if std::fs::rename(temp_path, target).is_ok() {
+        return Ok(());
+    }
+    std::fs::copy(temp_path, target)?;
+    std::fs::remove_file(temp_path)?;
+    Ok(())
 }
 
 fn unique_target_path(dir: &Path, name: &str) -> PathBuf {
