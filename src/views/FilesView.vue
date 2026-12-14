@@ -51,6 +51,13 @@ async function pickFiles() {
   net.setDropped(Array.isArray(selected) ? selected : [selected])
 }
 
+async function pickFolder() {
+  shareError.value = ''
+  const selected = await open({ multiple: true, directory: true })
+  if (!selected) return
+  net.setDropped(Array.isArray(selected) ? selected : [selected])
+}
+
 async function shareNow() {
   if (!shareTargetId.value || !pendingPaths.value.length) return
   sharing.value = true
@@ -113,9 +120,10 @@ async function openSavedFile(path: string) {
     </div>
 
     <div class="dropzone" @click="pickFiles">
-      <span class="drop-title">拖放文件到窗口，或点击选择文件</span>
-      <span class="drop-desc">单文件不超过 2 GiB，单次最多 20 个；不支持文件夹</span>
+      <span class="drop-title">拖放文件或文件夹到窗口，或点击选择文件</span>
+      <span class="drop-desc">单文件不超过 2 GiB，单次最多 200 个文件、总计 8 GiB；文件夹会递归展开</span>
     </div>
+    <button class="btn ghost small folder-btn" @click="pickFolder">选择文件夹</button>
 
     <ul v-if="pendingPaths.length" class="file-list">
       <li v-for="path in pendingPaths" :key="path" class="file-row">
@@ -159,7 +167,7 @@ async function openSavedFile(path: string) {
         </div>
         <ul class="file-list">
           <li v-for="file in offer.files" :key="file.fileId" class="file-row">
-            <span class="mono ellipsis">{{ file.name }}</span>
+            <span class="mono ellipsis">{{ file.relativePath || file.name }}</span>
             <span class="muted mono">{{ formatSize(file.size) }}</span>
           </li>
         </ul>
@@ -245,6 +253,8 @@ async function openSavedFile(path: string) {
   margin: 10px 0 0;
   padding: 0;
   list-style: none;
+  max-height: 240px;
+  overflow-y: auto;
 }
 
 .file-row {
@@ -256,6 +266,10 @@ async function openSavedFile(path: string) {
   border-radius: 8px;
   background: var(--bg-elevated);
   font-size: 12px;
+}
+
+.folder-btn {
+  margin-top: 8px;
 }
 
 .share-form {

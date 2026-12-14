@@ -136,14 +136,25 @@ pub async fn set_device_alias(
     state.network.set_alias(&device_id, alias).await
 }
 
-/// 在资源管理器中定位并选中文件
+/// 在资源管理器中定位并选中文件；文件已被移动时退回到其所在目录
 #[tauri::command]
 pub async fn reveal_file(path: String) -> Result<(), String> {
-    std::process::Command::new("explorer")
-        .arg(format!("/select,{path}"))
+    use std::os::windows::process::CommandExt;
+
+    let file = std::path::PathBuf::from(&path);
+    let mut command = std::process::Command::new("explorer");
+    if file.is_file() {
+        // 用原始参数并显式加引号，避免路径含空格/中文时被自动加引号导致 /select 解析失败
+        command.raw_arg(format!("/select,\"{}\"", file.display()));
+    } else if let Some(parent) = file.parent().filter(|parent| parent.is_dir()) {
+        command.arg(parent);
+    } else {
+        return Err(format!("文件不存在或已被移动：{path}"));
+    }
+    command
         .spawn()
         .map(|_| ())
-        .map_err(|err| err.to_string())
+        .map_err(|err| format!("打开资源管理器失败：{err}"))
 }
 
 #[tauri::command]

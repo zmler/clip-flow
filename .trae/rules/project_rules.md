@@ -12,7 +12,7 @@
 
 ## 范围红线
 - v1.0 闭环：配对 → 文字/图片双向自动同步 → 拖放窗口分享文件 → 接收方手动下载保存。文件右键（资源管理器）分享已明确不做，不再列入计划。
-- 不做：公网/NAT/中继/云端/账号体系、手机端与 Web 端、文件夹递归分享、断点续传、群组、权限后台。
+- 不做：公网/NAT/中继/云端/账号体系、手机端与 Web 端、断点续传、群组、权限后台。
 - 文件分享与剪贴板同步是两条独立流程，禁止把文件分享实现成"复制路径到剪贴板"。
 - 文件接收默认为「用户点击下载并选择目录」；用户在设置中显式配置「默认保存位置」后，才自动保存到该目录（opt-in）。两种情况都禁止自动打开、自动写入系统剪贴板。
 - 手动输入 IP:端口连接是 P0；UDP 自动发现仅为辅助，发现失败不得阻塞手动连接。
@@ -24,9 +24,9 @@
 - TCP 服务端 `0.0.0.0:38671`（控制消息 + 剪贴板 + 文件传输），UDP 发现 `38672`。
 - 帧格式：`[4B 大端 header_len][JSON header][4B payload_len][binary payload]`；大文件数据与剪贴板事件分离调度，不得互相阻塞。
 - 消息类型：hello / hello_ack、pair_request / pair_accept、heartbeat、clipboard.text、clipboard.image、share.offer / share.accept / share.reject / file_chunk / transfer.complete / error。
-- 分享流程：offer 只发清单（文件名、大小、Hash、分享 ID），接收方确认（share.accept，v1 已合并原 download_request 语义）后才传字节；接收端写临时文件 → 校验 BLAKE3 → 移动到用户目录。
+- 分享流程：offer 只发清单（文件名、大小、Hash、分享 ID、可选相对路径），接收方确认（share.accept，v1 已合并原 download_request 语义）后才传字节；接收端写临时文件 → 校验 BLAKE3 → 按相对路径建子目录并移动到用户目录（相对路径需过滤 `..` 等穿越段）。
 - 多网卡：枚举并展示全部 IPv4，监听所有接口，发现报文经各有效接口发送；连接失败时轮询已保存的其他地址。
-- 限制（可配置）：文字 5 MiB、图片 20 MiB、单文件 2 GiB、单次最多 20 个文件；超限提示并跳过，不得崩溃。
+- 限制（可配置）：文字 5 MiB、图片 20 MiB、单文件 2 GiB、单次最多 200 个文件（文件夹递归展开）、单次总计 8 GiB；超限提示并跳过，不得崩溃。
 
 ## 目录结构约束
 `src/{components,views,stores,api}`；`src-tauri/src/{commands,app,network,device,sync,sharing,storage,security}`（剪贴板监听与读写由 `sync` 承担）。新增模块须落入既有边界，不随意新建顶层目录。

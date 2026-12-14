@@ -16,8 +16,10 @@ use crate::network::protocol::{
 use crate::network::NetworkManager;
 use crate::sync::ClipSync;
 
-pub const MAX_SHARE_FILES: usize = 20;
+pub const MAX_SHARE_FILES: usize = 200;
 pub const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// 单次分享的总大小上限（文件夹展开后累加）
+pub const MAX_SHARE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 const CHUNK_SIZE: usize = 256 * 1024;
 const PROGRESS_STEP: u64 = 1024 * 1024;
 
@@ -76,6 +78,8 @@ struct DownloadState {
     share_id: String,
     file_id: String,
     name: String,
+    /// 文件夹分享时的相对保存路径（相对用户所选目录）
+    relative_path: Option<PathBuf>,
     temp_path: PathBuf,
     target_dir: PathBuf,
     expected_hash: String,
@@ -209,30 +213,39 @@ impl Sharing {
 
         let mut files = Vec::new();
         let mut outgoing_files = Vec::new();
+        let mut total_bytes = 0u64;
         for raw in paths {
             let path = PathBuf::from(&raw);
             let metadata = tokio::fs::metadata(&path)
                 .await
                 .map_err(|err| format!("无法读取 {}：{err}", path.display()))?;
-            if !metadata.is_file() {
-                return Err(format!("{} 不是普通文件（暂不支持文件夹）", path.display()));
+            if metadata.is_dir() {
+                let entries = collect_dir_entries(path.clone()).await?;
+                if entries.is_empty() {
+                    return Err(format!("{} 是空文件夹", path.display()));
+                }
+                for (file_path, relative) in entries {
+                    push_share_file(
+                        file_path,
+                        Some(relative),
+                        &mut files,
+                        &mut outgoing_files,
+                        &mut total_bytes,
+                    )
+                    .await?;
+                }
+            } else if metadata.is_file() {
+                push_share_file(
+                    path,
+                    None,
+                    &mut files,
+                    &mut outgoing_files,
+                    &mut total_bytes,
+                )
+                .await?;
+            } else {
+                return Err(format!("{} 不是普通文件或文件夹", path.display()));
             }
-            if metadata.len() > MAX_FILE_BYTES {
-                return Err(format!("{} 超过单文件 2 GiB 限制", path.display()));
-            }
-            let name = path
-                .file_name()
-                .map(|name| name.to_string_lossy().to_string())
-                .ok_or_else(|| format!("{} 文件名非法", path.display()))?;
-            let (size, hash) = hash_file(path.clone()).await?;
-            let meta = ShareFileMeta {
-                file_id: Uuid::new_v4().to_string(),
-                name,
-                size,
-                hash,
-            };
-            files.push(meta.clone());
-            outgoing_files.push(OutgoingFile { meta, path });
         }
 
         let offer = ShareOfferPayload {
@@ -317,6 +330,10 @@ impl Sharing {
                         share_id: share_id.to_string(),
                         file_id: file.file_id.clone(),
                         name: file.name.clone(),
+                        relative_path: file
+                            .relative_path
+                            .as_deref()
+                            .and_then(safe_relative_path),
                         temp_path: temp_dir.join(format!("{}.part", file.file_id)),
                         target_dir: target.clone(),
                         expected_hash: file.hash.clone(),
@@ -505,6 +522,10 @@ impl Sharing {
         }
         if payload.files.iter().any(|file| file.size > MAX_FILE_BYTES) {
             tracing::warn!("共享清单包含超过 2 GiB 的文件，已忽略");
+            return;
+        }
+        if payload.files.iter().map(|file| file.size).sum::<u64>() > MAX_SHARE_BYTES {
+            tracing::warn!("共享清单总大小超限，已忽略");
             return;
         }
 
@@ -723,7 +744,29 @@ impl Sharing {
         }
 
         let temp_path = state.temp_path.clone();
-        let final_path = unique_target_path(&state.target_dir, &state.name);
+        // 文件夹分享时按相对路径还原目录结构
+        let target_path = match &state.relative_path {
+            Some(relative) => state.target_dir.join(relative),
+            None => state.target_dir.join(&state.name),
+        };
+        let target_parent = target_path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| state.target_dir.clone());
+        if let Err(err) = std::fs::create_dir_all(&target_parent) {
+            tracing::warn!(error = %err, "创建目标子目录失败");
+            let _ = std::fs::remove_file(&temp_path);
+            self.emit_status(
+                &payload.share_id,
+                Some(payload.file_id.clone()),
+                Some(state.name.clone()),
+                "failed",
+                Some(format!("创建目录失败：{err}")),
+            );
+            self.finish_share_if_done(&payload.share_id);
+            return;
+        }
+        let final_path = unique_target_path(&target_parent, &state.name);
         let moved = tauri::async_runtime::spawn_blocking({
             let temp_path = temp_path.clone();
             let final_path = final_path.clone();
@@ -742,8 +785,6 @@ impl Sharing {
                     "completed",
                     Some(final_path.display().to_string()),
                 );
-                self.clip_sync
-                    .notify("文件已保存", &format!("{} 已保存到所选目录", state.name));
             }
             Err(err) => {
                 tracing::warn!(error = %err, "保存文件失败");
@@ -760,12 +801,15 @@ impl Sharing {
             }
         }
 
-        // 当前共享的所有文件都完成后清理清单
-        self.finish_share_if_done(&payload.share_id);
+        // 当前共享的所有文件都完成后清理清单，并只发一次完成通知（文件夹分享避免逐文件刷屏）
+        if self.finish_share_if_done(&payload.share_id) {
+            self.clip_sync
+                .notify("文件已保存", &format!("{} 已保存到所选目录", state.name));
+        }
     }
 
-    /// 该共享的所有文件都已结束时清理清单与取消标记
-    fn finish_share_if_done(&self, share_id: &str) {
+    /// 该共享的所有文件都已结束时清理清单与取消标记，返回是否已全部结束
+    fn finish_share_if_done(&self, share_id: &str) -> bool {
         let share_done = {
             let downloads = self.downloads.lock().unwrap();
             !downloads.keys().any(|(sid, _)| sid == share_id)
@@ -778,6 +822,7 @@ impl Sharing {
                 .retain(|(sid, _)| sid != share_id);
             self.emit_offers();
         }
+        share_done
     }
 
     pub async fn handle_error(&self, payload: ErrorPayload) {
@@ -927,6 +972,109 @@ async fn hash_file(path: PathBuf) -> Result<(u64, String), String> {
     })
     .await
     .map_err(|err| err.to_string())?
+}
+
+/// 校验单个待分享文件并加入清单，同时累加总大小
+async fn push_share_file(
+    path: PathBuf,
+    relative_path: Option<String>,
+    files: &mut Vec<ShareFileMeta>,
+    outgoing_files: &mut Vec<OutgoingFile>,
+    total_bytes: &mut u64,
+) -> Result<(), String> {
+    if files.len() >= MAX_SHARE_FILES {
+        return Err(format!("单次最多分享 {MAX_SHARE_FILES} 个文件"));
+    }
+    let metadata = tokio::fs::metadata(&path)
+        .await
+        .map_err(|err| format!("无法读取 {}：{err}", path.display()))?;
+    if !metadata.is_file() {
+        return Err(format!("{} 不是普通文件", path.display()));
+    }
+    if metadata.len() > MAX_FILE_BYTES {
+        return Err(format!("{} 超过单文件 2 GiB 限制", path.display()));
+    }
+    *total_bytes += metadata.len();
+    if *total_bytes > MAX_SHARE_BYTES {
+        return Err(format!(
+            "单次分享总大小不能超过 {} GiB",
+            MAX_SHARE_BYTES / 1024 / 1024 / 1024
+        ));
+    }
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .ok_or_else(|| format!("{} 文件名非法", path.display()))?;
+    let (size, hash) = hash_file(path.clone()).await?;
+    let meta = ShareFileMeta {
+        file_id: Uuid::new_v4().to_string(),
+        name,
+        size,
+        hash,
+        relative_path,
+    };
+    files.push(meta.clone());
+    outgoing_files.push(OutgoingFile { meta, path });
+    Ok(())
+}
+
+/// 递归收集文件夹内的文件，返回绝对路径与相对路径（含根目录名，使用 / 分隔）
+async fn collect_dir_entries(root: PathBuf) -> Result<Vec<(PathBuf, String)>, String> {
+    let base = root
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| root.clone());
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut entries = Vec::new();
+        walk_dir(&root, &base, &mut entries)?;
+        Ok(entries)
+    })
+    .await
+    .map_err(|err| err.to_string())?
+}
+
+fn walk_dir(dir: &Path, base: &Path, out: &mut Vec<(PathBuf, String)>) -> Result<(), String> {
+    let entries = std::fs::read_dir(dir)
+        .map_err(|err| format!("读取 {} 失败：{err}", dir.display()))?;
+    for entry in entries {
+        // 超出上限后不再继续遍历，由 push_share_file 统一报错
+        if out.len() > MAX_SHARE_FILES {
+            return Ok(());
+        }
+        let entry = entry.map_err(|err| err.to_string())?;
+        let file_type = entry.file_type().map_err(|err| err.to_string())?;
+        if file_type.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        if file_type.is_dir() {
+            walk_dir(&path, base, out)?;
+        } else if file_type.is_file() {
+            let relative = path
+                .strip_prefix(base)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            out.push((path, relative));
+        }
+    }
+    Ok(())
+}
+
+/// 将清单中的相对路径规范化为安全路径，过滤空段与 `..`，避免路径穿越
+fn safe_relative_path(raw: &str) -> Option<PathBuf> {
+    let mut path = PathBuf::new();
+    for part in raw.split(['/', '\\']) {
+        if part.is_empty() || part == "." || part == ".." || part.contains(':') {
+            continue;
+        }
+        path.push(part);
+    }
+    if path.as_os_str().is_empty() {
+        None
+    } else {
+        Some(path)
+    }
 }
 
 /// 统计目录（含子项）占用字节数

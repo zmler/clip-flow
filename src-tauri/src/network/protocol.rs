@@ -126,6 +126,9 @@ pub struct ShareFileMeta {
     pub name: String,
     pub size: u64,
     pub hash: String,
+    /// 文件夹分享时的相对路径（含根目录名，使用 / 分隔）；单文件分享为空
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relative_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

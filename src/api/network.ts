@@ -92,6 +92,8 @@ export interface ShareFileMeta {
   name: string
   size: number
   hash: string
+  /** 文件夹分享时的相对路径（含根目录名），单文件分享为空 */
+  relativePath?: string | null
 }
 
 export interface ShareOffer {
