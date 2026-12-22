@@ -307,3 +307,92 @@ pub async fn set_notify_enabled(
     crate::app::tray::refresh(&app);
     Ok(enabled)
 }
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiagnosticLogsView {
+    /// 崩溃日志内容（crash.log 末尾），无记录时为空
+    pub crash_log: String,
+    /// 运行日志中的 WARN/ERROR 行，按时间正序
+    pub error_lines: Vec<String>,
+    /// 日志目录，用于界面提示文件位置
+    pub log_dir: String,
+}
+
+/// 读取文件末尾最多 max 字节；文件不存在时返回 None
+fn tail_bytes(path: &std::path::Path, max: u64) -> Option<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let metadata = std::fs::metadata(path).ok()?;
+    let mut file = std::fs::File::open(path).ok()?;
+    let start = metadata.len().saturating_sub(max);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut buffer = Vec::new();
+    file.read_to_end(&mut buffer).ok()?;
+    Some(buffer)
+}
+
+/// 读取崩溃日志与运行日志中的错误行，供「日志」页展示
+#[tauri::command]
+pub async fn read_diagnostic_logs(app: tauri::AppHandle) -> Result<DiagnosticLogsView, String> {
+    use tauri::Manager;
+
+    let log_dir = app
+        .path()
+        .app_log_dir()
+        .map_err(|err| format!("定位日志目录失败：{err}"))?;
+    let crash_log = tail_bytes(&log_dir.join("crash.log"), 256 * 1024)
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        .unwrap_or_default();
+    let error_lines = tail_bytes(&log_dir.join("clipflow.log"), 512 * 1024)
+        .map(|bytes| {
+            String::from_utf8_lossy(&bytes)
+                .lines()
+                .filter(|line| line.contains("ERROR") || line.contains("WARN"))
+                .rev()
+                .take(200)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    Ok(DiagnosticLogsView {
+        crash_log,
+        error_lines,
+        log_dir: log_dir.display().to_string(),
+    })
+}
+
+/// 清空崩溃日志
+#[tauri::command]
+pub async fn clear_crash_log(app: tauri::AppHandle) -> Result<(), String> {
+    use tauri::Manager;
+
+    let log_dir = app
+        .path()
+        .app_log_dir()
+        .map_err(|err| format!("定位日志目录失败：{err}"))?;
+    match std::fs::remove_file(log_dir.join("crash.log")) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!("清空崩溃日志失败：{err}")),
+    }
+}
+
+/// 在资源管理器中打开日志目录
+#[tauri::command]
+pub async fn open_log_dir(app: tauri::AppHandle) -> Result<(), String> {
+    use tauri::Manager;
+
+    let log_dir = app
+        .path()
+        .app_log_dir()
+        .map_err(|err| format!("定位日志目录失败：{err}"))?;
+    std::process::Command::new("explorer")
+        .arg(&log_dir)
+        .spawn()
+        .map(|_| ())
+        .map_err(|err| format!("打开日志目录失败：{err}"))
+}

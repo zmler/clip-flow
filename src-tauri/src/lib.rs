@@ -30,6 +30,7 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             let log_dir = app::logging::init(app.handle())?;
+            app::logging::install_panic_hook(&log_dir);
             app::proxy::use_direct_if_proxy_unreachable();
             tracing::info!(
                 version = %app.package_info().version,
@@ -108,7 +109,10 @@ pub fn run() {
             commands::set_cache_dir,
             commands::clear_cache,
             commands::get_notify_enabled,
-            commands::set_notify_enabled
+            commands::set_notify_enabled,
+            commands::read_diagnostic_logs,
+            commands::clear_crash_log,
+            commands::open_log_dir
         ])
         .on_window_event(|window, event| {
             // 关闭主窗口时隐藏到托盘，保持后台同步能力

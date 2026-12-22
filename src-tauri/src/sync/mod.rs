@@ -1,6 +1,6 @@
 ﻿use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -31,6 +31,12 @@ const SUPPRESS_WINDOW: Duration = Duration::from_millis(1000);
 const EVENT_TTL: Duration = Duration::from_secs(600);
 /// 同内容短时间重复发送的保护窗口（用户稍后再次复制仍会同步）
 const REPEAT_GUARD: Duration = Duration::from_millis(500);
+/// 剪贴板连续变化的合并窗口：窗口内只读取最后一次变化。
+/// 微信双击聊天记录等操作会在极短时间内「清空-写入-恢复旧内容」连发多次事件，
+/// 合并后内容与之前一致即可识别为假事件，避免误广播
+const SETTLE_WINDOW: Duration = Duration::from_millis(250);
+/// 延迟渲染型应用重试读取前的等待时间
+const DELAYED_RENDER_RETRY: Duration = Duration::from_millis(150);
 
 pub const EVENT_CLIPBOARD_SYNC: &str = "clipboard-sync";
 pub const EVENT_HISTORY: &str = "history-updated";
@@ -122,6 +128,12 @@ pub struct ClipSync {
     last_sent: Mutex<Option<(String, Instant)>>,
     seen_events: Mutex<HashMap<String, Instant>>,
     history: Mutex<VecDeque<HistoryEntry>>,
+    /// 剪贴板事件序号，用于合并窗口内只让最后一次事件执行读取
+    event_generation: AtomicU64,
+    /// 距上次读取累计的剪贴板变化次数，大于 1 表示事件连发
+    events_since_read: AtomicUsize,
+    /// 最近一次在本机剪贴板上观察到的内容 Hash，用于识别「内容未变化」的连发事件
+    last_observed: Mutex<Option<String>>,
 }
 
 impl ClipSync {
@@ -150,6 +162,9 @@ impl ClipSync {
             last_sent: Mutex::new(None),
             seen_events: Mutex::new(HashMap::new()),
             history: Mutex::new(VecDeque::new()),
+            event_generation: AtomicU64::new(0),
+            events_since_read: AtomicUsize::new(0),
+            last_observed: Mutex::new(None),
         };
         // 启动时加载上次持久化的历史记录（仅元数据，内容按需读取）
         sync.load_persisted_history();
@@ -510,21 +525,47 @@ impl ClipSync {
         }
     }
 
-    /// 系统剪贴板变化回调（运行在监听线程）
+    /// 系统剪贴板变化回调（运行在监听线程）。
+    /// 变化在合并窗口内去抖，只读取最后一次，过滤应用连发的中间态事件
     pub fn on_local_clipboard(self: &Arc<Self>) {
-        if self.handle_clipboard_once() {
+        let generation = self.event_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        self.events_since_read.fetch_add(1, Ordering::SeqCst);
+        let sync = self.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(SETTLE_WINDOW);
+            // 合并窗口内出现了更新的变化时，交由最后一次事件负责读取
+            if sync.event_generation.load(Ordering::SeqCst) != generation {
+                return;
+            }
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                sync.handle_clipboard_settled();
+            }));
+            if result.is_err() {
+                tracing::error!("剪贴板处理发生 panic，本次变化已跳过");
+            }
+        });
+    }
+
+    /// 合并窗口结束后读取一次剪贴板内容并分发
+    fn handle_clipboard_settled(self: &Arc<Self>) {
+        let burst = self.events_since_read.swap(0, Ordering::SeqCst);
+        if self.dispatch_clipboard(burst) {
             return;
         }
         // 延迟渲染型应用（部分截图工具）事件到达时数据可能尚未就绪，稍后重试一次
         let sync = self.clone();
         std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(150));
-            sync.handle_clipboard_once();
+            std::thread::sleep(DELAYED_RENDER_RETRY);
+            let result =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sync.dispatch_clipboard(burst)));
+            if result.is_err() {
+                tracing::error!("剪贴板重试读取发生 panic，本次变化已跳过");
+            }
         });
     }
 
     /// 读取并分发一次剪贴板内容；返回是否读取到文字或图片
-    fn handle_clipboard_once(&self) -> bool {
+    fn dispatch_clipboard(&self, burst: usize) -> bool {
         let settings = self.settings();
         if !settings.enabled || (!settings.text_enabled && !settings.image_enabled) {
             return true;
@@ -532,11 +573,11 @@ impl ClipSync {
 
         match read_clipboard_content(settings.text_enabled, settings.image_enabled) {
             LocalContent::Text(text) => {
-                self.send_local_text(&text);
+                self.send_local_text(&text, burst);
                 true
             }
             LocalContent::Image(image) => {
-                self.send_local_image(image);
+                self.send_local_image(image, burst);
                 true
             }
             LocalContent::Empty => {
@@ -546,7 +587,7 @@ impl ClipSync {
         }
     }
 
-    fn send_local_text(&self, text: &str) {
+    fn send_local_text(&self, text: &str, burst: usize) {
         let settings = self.settings();
         if !settings.enabled || !settings.text_enabled || text.is_empty() {
             return;
@@ -557,8 +598,13 @@ impl ClipSync {
         }
 
         let hash = blake3::hash(text.as_bytes()).to_hex().to_string();
+        self.mark_observed(&hash);
         if self.should_ignore() {
             tracing::debug!("处于自写入抑制窗口，忽略剪贴板变化");
+            return;
+        }
+        if self.is_spurious_repeat(&hash, burst) {
+            tracing::debug!("连发事件合并后内容未变化，跳过重复广播");
             return;
         }
         if self.is_recent_repeat(&hash) {
@@ -600,7 +646,7 @@ impl ClipSync {
         }
     }
 
-    fn send_local_image(&self, image: arboard::ImageData<'static>) {
+    fn send_local_image(&self, image: arboard::ImageData<'static>, burst: usize) {
         let settings = self.settings();
         if !settings.enabled || !settings.image_enabled {
             return;
@@ -632,8 +678,13 @@ impl ClipSync {
         }
 
         let hash = blake3::hash(&png).to_hex().to_string();
+        self.mark_observed(&hash);
         if self.should_ignore() {
             tracing::debug!("处于自写入抑制窗口，忽略剪贴板变化");
+            return;
+        }
+        if self.is_spurious_repeat(&hash, burst) {
+            tracing::debug!("连发事件合并后内容未变化，跳过重复广播");
             return;
         }
         if self.is_recent_repeat(&hash) {
@@ -883,6 +934,22 @@ impl ClipSync {
         });
     }
 
+    /// 记录本机剪贴板最近观察到的内容 Hash（无论是否广播，内容确实存在即记录）
+    fn mark_observed(&self, hash: &str) {
+        *self.last_observed.lock().unwrap() = Some(hash.to_string());
+    }
+
+    /// 连发事件合并后内容与之前一致：多为应用「清空剪贴板又恢复旧内容」造成
+    /// （如微信双击聊天记录后恢复上次复制的内容），跳过广播；
+    /// 单次事件的相同内容仍视为用户主动重新复制，照常同步
+    fn is_spurious_repeat(&self, hash: &str, burst: usize) -> bool {
+        if burst <= 1 {
+            return false;
+        }
+        let guard = self.last_observed.lock().unwrap();
+        matches!(guard.as_ref(), Some(observed) if observed == hash)
+    }
+
     fn is_recent_repeat(&self, hash: &str) -> bool {
         let guard = self.last_sent.lock().unwrap();
         matches!(guard.as_ref(), Some((sent, at)) if sent == hash && at.elapsed() < REPEAT_GUARD)
@@ -1039,98 +1106,142 @@ impl ClipSync {
 }
 
 fn read_clipboard_content(text_enabled: bool, image_enabled: bool) -> LocalContent {
-    {
-        let mut clipboard = match arboard::Clipboard::new() {
-            Ok(clipboard) => clipboard,
-            Err(err) => {
-                tracing::debug!(error = %err, "打开剪贴板失败");
-                return LocalContent::Empty;
-            }
-        };
-
-        if text_enabled {
+    if text_enabled {
+        // 文字读取放在独立作用域，读完立即关闭剪贴板再尝试图片
+        if let Ok(mut clipboard) = arboard::Clipboard::new() {
             if let Ok(text) = clipboard.get_text() {
                 if !text.is_empty() {
                     return LocalContent::Text(text);
                 }
             }
         }
-        if image_enabled {
-            if let Ok(image) = clipboard.get_image() {
-                return LocalContent::Image(image);
-            }
-        }
     }
 
-    // 部分截图/图片工具只提供 CF_BITMAP，arboard 读取失败时走位图兜底
     if image_enabled {
-        if let Some(image) = read_bitmap_fallback() {
+        if let Some(image) = read_clipboard_image() {
             return LocalContent::Image(image);
         }
     }
     LocalContent::Empty
 }
 
-fn read_bitmap_fallback() -> Option<arboard::ImageData<'static>> {
-    use clipboard_win::{formats, get_clipboard};
+/// 直接读取剪贴板中的 CF_DIBV5 / CF_DIB 原始字节并自行解析为 RGBA。
+/// 不再经由第三方位图解码器，避免其对异常位图数据越界访问导致闪退（如微信「复制图片」）
+fn read_clipboard_image() -> Option<arboard::ImageData<'static>> {
+    use windows_sys::Win32::System::DataExchange::GetClipboardData;
+    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 
-    let bmp: Vec<u8> = match get_clipboard(formats::Bitmap) {
-        Ok(bytes) => bytes,
+    const CF_DIB: u32 = 8;
+    const CF_DIBV5: u32 = 17;
+
+    // clipboard-win 的 Clipboard 守卫负责打开剪贴板并在返回时关闭
+    let _clipboard = match clipboard_win::Clipboard::new() {
+        Ok(clipboard) => clipboard,
         Err(err) => {
-            tracing::debug!(error = %err, "剪贴板位图读取失败");
+            tracing::debug!(error = %err, "打开剪贴板失败");
             return None;
         }
     };
-    match decode_bmp(&bmp) {
-        Ok((width, height, rgba)) => Some(arboard::ImageData {
-            width,
-            height,
-            bytes: std::borrow::Cow::Owned(rgba),
-        }),
-        Err(err) => {
-            tracing::warn!(error = %err, "剪贴板位图解码失败");
-            None
+    for format in [CF_DIBV5, CF_DIB] {
+        if !clipboard_win::raw::is_format_avail(format) {
+            continue;
+        }
+        let handle = unsafe { GetClipboardData(format) };
+        if handle.is_null() {
+            continue;
+        }
+        let size = unsafe { GlobalSize(handle) };
+        let data = unsafe { GlobalLock(handle) };
+        if data.is_null() {
+            continue;
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), size) }.to_vec();
+        unsafe { GlobalUnlock(handle) };
+        match decode_dib(&bytes) {
+            Ok((width, height, rgba)) => {
+                return Some(arboard::ImageData {
+                    width,
+                    height,
+                    bytes: std::borrow::Cow::Owned(rgba),
+                });
+            }
+            Err(err) => {
+                tracing::debug!(format, error = %err, "剪贴板位图解析失败");
+            }
         }
     }
+    None
 }
 
-/// 解析 clipboard-win 输出的 BMP（BI_RGB，24/32 位）为 RGBA
-fn decode_bmp(bmp: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
-    if bmp.len() < 54 || &bmp[0..2] != b"BM" {
-        return Err("不是有效的 BMP 数据".to_string());
+/// 解析剪贴板原始 DIB（BITMAPINFOHEADER + 像素数据），仅支持 24/32 位非压缩位图。
+/// 与 BMP 文件不同，DIB 没有 14 字节文件头，像素区偏移由头部信息推算，
+/// 全程使用安全代码并校验长度边界
+fn decode_dib(dib: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
+    if dib.len() < 40 {
+        return Err("DIB 数据长度不足".to_string());
     }
-    let off_bits = u32::from_le_bytes(bmp[10..14].try_into().unwrap()) as usize;
-    let width = i32::from_le_bytes(bmp[18..22].try_into().unwrap());
-    let height = i32::from_le_bytes(bmp[22..26].try_into().unwrap());
-    let bpp = u16::from_le_bytes(bmp[28..30].try_into().unwrap());
-    let compression = u32::from_le_bytes(bmp[30..34].try_into().unwrap());
+    let header_size = u32::from_le_bytes(dib[0..4].try_into().unwrap()) as usize;
+    let width = i32::from_le_bytes(dib[4..8].try_into().unwrap());
+    let height = i32::from_le_bytes(dib[8..12].try_into().unwrap());
+    let bpp = u16::from_le_bytes(dib[14..16].try_into().unwrap());
+    let compression = u32::from_le_bytes(dib[16..20].try_into().unwrap());
+    let colors_used = u32::from_le_bytes(dib[32..36].try_into().unwrap()) as usize;
 
-    if width <= 0 || height == 0 || !matches!(bpp, 24 | 32) || compression != 0 {
+    if width <= 0 || height == 0 || !matches!(bpp, 24 | 32) {
         return Err(format!(
-            "不支持的位图格式 width={width} height={height} bpp={bpp} compression={compression}"
+            "不支持的 DIB 格式 width={width} height={height} bpp={bpp}"
         ));
+    }
+    // BI_RGB(0)；BI_BITFIELDS(3) 仅支持 32 位，且掩码在 40 字节头之后或已包含在 V4/V5 头内
+    if compression != 0 && !(compression == 3 && bpp == 32 && header_size >= 40) {
+        return Err(format!("不支持的压缩类型 compression={compression}"));
     }
 
     let w = width as usize;
     let h = height.unsigned_abs() as usize;
     let byte_per_pixel = bpp as usize / 8;
-    let row_size = ((w * bpp as usize + 31) / 32) * 4;
-    if off_bits + row_size * h > bmp.len() {
-        return Err("BMP 像素数据长度不足".to_string());
+    let row_size = ((w.saturating_mul(bpp as usize).saturating_add(31)) / 32).saturating_mul(4);
+    let pixel_offset = header_size
+        .saturating_add(if compression == 3 && header_size == 40 { 12 } else { 0 })
+        .saturating_add(colors_used.saturating_mul(4));
+    let rgba_len = w
+        .checked_mul(h)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or_else(|| "图片尺寸超出处理上限".to_string())?;
+    if rgba_len > MAX_IMAGE_RGBA_BYTES {
+        return Err("图片尺寸超出处理上限".to_string());
+    }
+    if pixel_offset.saturating_add(row_size.saturating_mul(h)) > dib.len() {
+        return Err("DIB 像素数据长度不足".to_string());
     }
 
-    let mut rgba = vec![0u8; w * h * 4];
+    let mut rgba = vec![0u8; rgba_len];
+    let mut has_alpha = false;
     for y in 0..h {
+        // height 为正时行序自底向上，需要翻转
         let src_y = if height > 0 { h - 1 - y } else { y };
-        let src = off_bits + src_y * row_size;
+        let src_row = pixel_offset + src_y * row_size;
         for x in 0..w {
-            let px = src + x * byte_per_pixel;
+            let px = src_row + x * byte_per_pixel;
             let dst = (y * w + x) * 4;
-            rgba[dst] = bmp[px + 2];
-            rgba[dst + 1] = bmp[px + 1];
-            rgba[dst + 2] = bmp[px];
-            // 截图位图常见 alpha 为 0，统一按不透明处理
-            rgba[dst + 3] = 255;
+            rgba[dst] = dib[px + 2];
+            rgba[dst + 1] = dib[px + 1];
+            rgba[dst + 2] = dib[px];
+            if bpp == 32 {
+                let alpha = dib[px + 3];
+                if alpha != 0 {
+                    has_alpha = true;
+                }
+                rgba[dst + 3] = alpha;
+            } else {
+                rgba[dst + 3] = 255;
+            }
+        }
+    }
+    // 剪贴板位图常见 alpha 全为 0，统一按不透明处理
+    if bpp == 32 && !has_alpha {
+        for alpha in rgba.iter_mut().skip(3).step_by(4) {
+            *alpha = 255;
         }
     }
     Ok((w, h, rgba))
@@ -1162,7 +1273,9 @@ fn write_clipboard_image(width: u32, height: u32, rgba: Vec<u8>) -> bool {
 }
 
 fn encode_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-    let expected = width as usize * height as usize * 4;
+    let expected = (width as usize)
+        .saturating_mul(height as usize)
+        .saturating_mul(4);
     if rgba.len() < expected {
         return Err("RGBA 数据长度不足".into());
     }
@@ -1237,12 +1350,18 @@ pub fn spawn_monitor(sync: Arc<ClipSync>) {
         };
         tracing::info!("剪贴板监听已启动");
         loop {
-            match monitor.recv() {
-                Ok(true) => sync.on_local_clipboard(),
-                Ok(false) => break,
-                Err(err) => {
+            // 监听内部解析异常数据时可能 panic，捕获后继续监听而不是中断
+            let received = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| monitor.recv()));
+            match received {
+                Ok(Ok(true)) => sync.on_local_clipboard(),
+                Ok(Ok(false)) => break,
+                Ok(Err(err)) => {
                     tracing::warn!(error = %err, "剪贴板监听中断");
                     break;
+                }
+                Err(_) => {
+                    tracing::error!("剪贴板监听发生 panic，已继续运行");
+                    continue;
                 }
             }
         }

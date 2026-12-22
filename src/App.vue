@@ -1,25 +1,59 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
+import { check, type Update } from '@tauri-apps/plugin-updater'
 import appIcon from '../src-tauri/icons/128x128.png'
 import { useNetworkStore } from './stores/network'
 import HomeView from './views/HomeView.vue'
 import FilesView from './views/FilesView.vue'
 import HistoryView from './views/HistoryView.vue'
+import LogsView from './views/LogsView.vue'
 import SettingsView from './views/SettingsView.vue'
 
 const network = useNetworkStore()
 const appVersion = __APP_VERSION__
 
-const active = ref<'home' | 'files' | 'history' | 'settings'>('home')
+const active = ref<'home' | 'files' | 'history' | 'logs' | 'settings'>('home')
 const tabs = [
   { key: 'home', label: '首页', title: '首页', desc: '本机信息与设备连接' },
   { key: 'files', label: '文件分享', title: '文件分享', desc: '拖放或选择文件发送给已配对设备' },
   { key: 'history', label: '历史记录', title: '历史记录', desc: '最近的同步内容，点击可重新复制' },
+  { key: 'logs', label: '日志', title: '日志', desc: '崩溃与错误日志查看' },
   { key: 'settings', label: '设置', title: '设置', desc: '同步开关与调试工具' }
 ] as const
 
 const current = computed(() => tabs.find((tab) => tab.key === active.value) ?? tabs[0])
+
+// 启动时自动检查一次更新；发现新版本时在侧栏版本号旁显示更新按钮
+const updateReady = ref(false)
+const updateVersion = ref('')
+const updateState = ref<'idle' | 'downloading' | 'installed'>('idle')
+let pendingUpdate: Update | null = null
+
+async function checkUpdateOnStartup() {
+  try {
+    const update = await check()
+    if (update) {
+      pendingUpdate = update
+      updateVersion.value = update.version
+      updateReady.value = true
+    }
+  } catch (err) {
+    console.warn('启动检查更新失败', err)
+  }
+}
+
+async function installUpdate() {
+  if (!pendingUpdate || updateState.value !== 'idle') return
+  updateState.value = 'downloading'
+  try {
+    await pendingUpdate.downloadAndInstall()
+    updateState.value = 'installed'
+  } catch (err) {
+    updateState.value = 'idle'
+    console.error('下载安装更新失败', err)
+  }
+}
 
 onMounted(async () => {
   try {
@@ -35,6 +69,8 @@ onMounted(async () => {
       active.value = 'files'
     }
   })
+
+  void checkUpdateOnStartup()
 })
 </script>
 
@@ -69,7 +105,28 @@ onMounted(async () => {
           <span class="status-dot" :class="{ paused: !network.settings.enabled }" />
           <span>{{ network.settings.enabled ? '同步已开启' : '同步已暂停' }}</span>
         </button>
-        <span class="version mono">v{{ appVersion }}</span>
+        <div class="version-row">
+          <span class="version mono">v{{ appVersion }}</span>
+          <button
+            v-if="updateReady"
+            class="update-btn"
+            :disabled="updateState !== 'idle'"
+            :title="
+              updateState === 'installed'
+                ? '更新已安装，重启 ClipFlow 后生效'
+                : `发现新版本 v${updateVersion}，点击下载安装`
+            "
+            @click="installUpdate"
+          >
+            {{
+              updateState === 'idle'
+                ? `更新 ${updateVersion}`
+                : updateState === 'downloading'
+                  ? '下载中…'
+                  : '重启生效'
+            }}
+          </button>
+        </div>
       </div>
     </aside>
 
@@ -85,6 +142,7 @@ onMounted(async () => {
       <HomeView v-if="active === 'home'" />
       <FilesView v-else-if="active === 'files'" />
       <HistoryView v-else-if="active === 'history'" />
+      <LogsView v-else-if="active === 'logs'" />
       <SettingsView v-else />
     </main>
   </div>
@@ -217,6 +275,32 @@ onMounted(async () => {
 .version {
   color: var(--text-muted);
   padding-left: 10px;
+}
+
+.version-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.update-btn {
+  padding: 3px 10px;
+  border-radius: var(--radius-chip);
+  background: var(--accent);
+  color: #fff;
+  font-size: 11px;
+  white-space: nowrap;
+  transition: background var(--transition);
+}
+
+.update-btn:hover:not(:disabled) {
+  background: var(--accent-hover);
+}
+
+.update-btn:disabled {
+  opacity: 0.6;
+  cursor: default;
 }
 
 .content {

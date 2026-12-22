@@ -232,3 +232,18 @@ export const setDeviceAlias = (deviceId: string, alias: string | null) =>
   invoke<void>('set_device_alias', { deviceId, alias })
 
 export const revealFile = (path: string) => invoke<void>('reveal_file', { path })
+
+export interface DiagnosticLogs {
+  /** 崩溃日志内容（crash.log 末尾），无记录时为空 */
+  crashLog: string
+  /** 运行日志中的 WARN/ERROR 行，按时间正序 */
+  errorLines: string[]
+  /** 日志目录，用于提示文件位置 */
+  logDir: string
+}
+
+export const readDiagnosticLogs = () => invoke<DiagnosticLogs>('read_diagnostic_logs')
+
+export const clearCrashLog = () => invoke<void>('clear_crash_log')
+
+export const openLogDir = () => invoke<void>('open_log_dir')
