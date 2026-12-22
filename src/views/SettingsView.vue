@@ -271,7 +271,7 @@ function testDeviceName(deviceId: string, deviceName: string) {
     <div class="limit-row">
       <div class="switch-text">
         <span class="switch-title">条数上限</span>
-        <span class="switch-desc">超出后自动删除最早记录，仅存于内存，退出即清空</span>
+        <span class="switch-desc">超出后自动删除最早记录；大图暂存缓存目录，启动或退出时清理</span>
       </div>
       <div class="limit-control">
         <input
