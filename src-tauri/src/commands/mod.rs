@@ -7,7 +7,7 @@ use crate::device::DeviceView;
 use crate::network::protocol::{ShareOfferPayload, TestMessagePayload, MSG_TEST};
 use crate::network::{LocalInfoView, PendingPairingView};
 use crate::sharing::ShareOfferView;
-use crate::sync::{HistoryItemView, SyncSettings};
+use crate::sync::{HistoryPageView, SyncSettings};
 
 #[tauri::command]
 pub async fn get_local_info(state: State<'_, AppState>) -> Result<LocalInfoView, String> {
@@ -110,8 +110,21 @@ pub async fn set_sync_settings(
 }
 
 #[tauri::command]
-pub async fn list_history(state: State<'_, AppState>) -> Result<Vec<HistoryItemView>, String> {
-    Ok(state.network.clip_sync().history_views())
+pub async fn history_page(
+    state: State<'_, AppState>,
+    offset: usize,
+    limit: usize,
+) -> Result<HistoryPageView, String> {
+    Ok(state.network.clip_sync().history_page(offset, limit))
+}
+
+/// 读取历史图片原图（data URL），用于点击放大查看
+#[tauri::command]
+pub async fn history_image(state: State<'_, AppState>, id: String) -> Result<String, String> {
+    let sync = state.network.clip_sync().clone();
+    tauri::async_runtime::spawn_blocking(move || sync.history_image(&id))
+        .await
+        .map_err(|err| err.to_string())?
 }
 
 #[tauri::command]

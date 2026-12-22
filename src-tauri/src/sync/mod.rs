@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
 use tauri_plugin_notification::NotificationExt;
 use tokio::sync::mpsc;
@@ -22,10 +22,8 @@ pub const MAX_TEXT_BYTES: usize = 5 * 1024 * 1024;
 pub const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 /// 图片解码后的 RGBA 内存上限，防止异常大图导致内存暴涨
 const MAX_IMAGE_RGBA_BYTES: usize = 100 * 1024 * 1024;
-/// 历史图片超过该大小时写入缓存目录，内存只保留缩略图
-const HISTORY_INLINE_BYTES: usize = 512 * 1024;
-/// 历史图片常驻内存的字节预算，超出后淘汰最旧条目
-const HISTORY_MEMORY_BUDGET: usize = 32 * 1024 * 1024;
+/// 历史记录单页最大条数，避免一次读取过多缩略图
+const HISTORY_PAGE_MAX: usize = 100;
 /// 本机写入剪贴板后抑制回环的时间窗口
 /// Windows 写入会投递多次 WM_CLIPBOARDUPDATE（含中间态），窗口内统一忽略
 const SUPPRESS_WINDOW: Duration = Duration::from_millis(1000);
@@ -39,7 +37,7 @@ pub const EVENT_HISTORY: &str = "history-updated";
 pub const EVENT_SYNC_SETTINGS: &str = "sync-settings-updated";
 pub const EVENT_NOTIFY_SETTINGS: &str = "notify-settings-updated";
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HistoryItemView {
     pub id: String,
@@ -51,21 +49,29 @@ pub struct HistoryItemView {
     pub device_id: Option<String>,
     pub device_name: Option<String>,
     pub timestamp: i64,
-    /// 图片历史的小尺寸预览（data URL）
+    /// 图片历史的小尺寸预览（data URL），按页读取时填充
     pub thumbnail: Option<String>,
 }
 
-/// 图片历史的存储位置：小图常驻内存，大图落缓存目录
-#[derive(Clone)]
-enum ImageStore {
-    Inline(Vec<u8>),
-    File(PathBuf),
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryPageView {
+    pub items: Vec<HistoryItemView>,
+    /// 历史记录总条数，用于前端翻页
+    pub total: usize,
 }
 
+/// 待落盘的历史内容
+enum HistoryContent {
+    Text(String),
+    Image(Vec<u8>),
+}
+
+#[derive(Clone)]
 struct HistoryEntry {
     view: HistoryItemView,
-    text: Option<String>,
-    image: Option<ImageStore>,
+    /// 内容文件路径：文字为 text/<id>.txt，图片为 images/<id>.png
+    path: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -145,8 +151,8 @@ impl ClipSync {
             seen_events: Mutex::new(HashMap::new()),
             history: Mutex::new(VecDeque::new()),
         };
-        // 启动时清空历史缓存，回收异常退出留下的临时图片
-        sync.clear_history_dir();
+        // 启动时加载上次持久化的历史记录（仅元数据，内容按需读取）
+        sync.load_persisted_history();
         sync
     }
 
@@ -205,17 +211,16 @@ impl ClipSync {
         if let Err(err) = storage::save(&self.config_dir, &snapshot) {
             tracing::warn!(error = %err, "历史记录上限写入失败");
         }
-        {
+        let removed: Vec<HistoryEntry> = {
             let mut history = self.history.lock().unwrap();
-            while history.len() > limit as usize {
-                if let Some(entry) = history.pop_back() {
-                    drop_entry_files(&entry);
-                }
-            }
+            let start = (limit as usize).min(history.len());
+            history.drain(start..).collect()
+        };
+        for entry in &removed {
+            self.remove_entry_files(entry);
         }
-        if let Err(err) = self.app.emit(EVENT_HISTORY, self.history_views()) {
-            tracing::warn!(error = %err, "历史记录事件发送失败");
-        }
+        self.write_index();
+        self.emit_history();
         self.settings()
     }
 
@@ -247,7 +252,7 @@ impl ClipSync {
             .unwrap_or(false)
     }
 
-    /// 设置缓存目录并持久化；切换后清空历史缓存，避免条目指向旧路径
+    /// 设置缓存目录并持久化；仅影响传输临时文件，历史记录保存在配置目录不受影响
     pub fn set_cache_dir(&self, dir: Option<String>) -> Result<String, String> {
         let normalized = dir
             .map(|value| value.trim().to_string())
@@ -262,7 +267,6 @@ impl ClipSync {
             let _ = std::fs::remove_file(&probe);
         }
 
-        let old_history_dir = self.history_dir();
         let snapshot = {
             let mut config = self.config.lock().unwrap();
             config.cache_dir = normalized.clone();
@@ -270,67 +274,173 @@ impl ClipSync {
         };
         storage::save(&self.config_dir, &snapshot).map_err(|err| err.to_string())?;
 
-        self.clear_history();
-        if old_history_dir != self.history_dir() {
-            let _ = std::fs::remove_dir_all(&old_history_dir);
-        }
         tracing::info!(dir = ?normalized, "缓存目录已更新");
         Ok(self.cache_dir_display())
     }
 
+    /// 历史记录目录：位于应用配置目录，重启后仍可恢复
     fn history_dir(&self) -> PathBuf {
-        self.cache_root().join("history")
+        self.config_dir.join("history")
     }
 
-    /// 大图写入缓存目录，小图保留在内存
-    fn persist_image(&self, id: &str, png: Vec<u8>) -> ImageStore {
-        if png.len() <= HISTORY_INLINE_BYTES {
-            return ImageStore::Inline(png);
-        }
-        let dir = self.history_dir();
+    fn history_text_dir(&self) -> PathBuf {
+        self.history_dir().join("text")
+    }
+
+    fn history_image_dir(&self) -> PathBuf {
+        self.history_dir().join("images")
+    }
+
+    fn history_thumb_dir(&self) -> PathBuf {
+        self.history_dir().join("thumbs")
+    }
+
+    fn history_index_path(&self) -> PathBuf {
+        self.history_dir().join("index.json")
+    }
+
+    /// 文字内容落盘
+    fn write_history_text(&self, id: &str, text: &str) -> Option<PathBuf> {
+        let dir = self.history_text_dir();
         if let Err(err) = std::fs::create_dir_all(&dir) {
-            tracing::warn!(error = %err, "创建历史缓存目录失败，图片保留在内存");
-            return ImageStore::Inline(png);
+            tracing::warn!(error = %err, "创建历史文字目录失败");
+            return None;
         }
-        let path = dir.join(format!("{id}.png"));
-        match std::fs::write(&path, &png) {
-            Ok(()) => ImageStore::File(path),
+        let path = dir.join(format!("{id}.txt"));
+        match std::fs::write(&path, text.as_bytes()) {
+            Ok(()) => Some(path),
             Err(err) => {
-                tracing::warn!(error = %err, "历史图片写入缓存失败，保留在内存");
-                ImageStore::Inline(png)
+                tracing::warn!(error = %err, "历史文字写入失败");
+                None
             }
         }
     }
 
-    fn clear_history_dir(&self) {
-        let dir = self.history_dir();
-        if !dir.exists() {
-            return;
+    /// 图片原图落盘
+    fn write_history_image(&self, id: &str, png: &[u8]) -> Option<PathBuf> {
+        let dir = self.history_image_dir();
+        if let Err(err) = std::fs::create_dir_all(&dir) {
+            tracing::warn!(error = %err, "创建历史图片目录失败");
+            return None;
         }
-        match std::fs::remove_dir_all(&dir) {
-            Ok(()) => tracing::info!(dir = %dir.display(), "已清理历史缓存目录"),
-            Err(err) => tracing::warn!(error = %err, "清理历史缓存目录失败"),
+        let path = dir.join(format!("{id}.png"));
+        match std::fs::write(&path, png) {
+            Ok(()) => Some(path),
+            Err(err) => {
+                tracing::warn!(error = %err, "历史图片写入失败");
+                None
+            }
         }
     }
 
-    /// 历史缓存占用的磁盘字节数
+    /// 缩略图单独落盘，索引文件只保存元数据，避免体积膨胀
+    fn write_history_thumb(&self, id: &str, png: &[u8]) -> Option<String> {
+        let thumb = thumbnail_png(png)?;
+        let dir = self.history_thumb_dir();
+        if let Err(err) = std::fs::create_dir_all(&dir) {
+            tracing::warn!(error = %err, "创建历史缩略图目录失败");
+            return Some(png_data_url(&thumb));
+        }
+        if let Err(err) = std::fs::write(dir.join(format!("{id}.png")), &thumb) {
+            tracing::warn!(error = %err, "历史缩略图写入失败");
+        }
+        Some(png_data_url(&thumb))
+    }
+
+    /// 读取条目缩略图；文件缺失时从原图重建
+    fn thumbnail_for(&self, entry: &HistoryEntry) -> Option<String> {
+        let path = self.history_thumb_dir().join(format!("{}.png", entry.view.id));
+        if let Ok(bytes) = std::fs::read(&path) {
+            return Some(png_data_url(&bytes));
+        }
+        let source = entry.path.as_ref()?;
+        let png = std::fs::read(source).ok()?;
+        self.write_history_thumb(&entry.view.id, &png)
+    }
+
+    /// 删除条目对应的内容与缩略图文件
+    fn remove_entry_files(&self, entry: &HistoryEntry) {
+        if let Some(path) = &entry.path {
+            let _ = std::fs::remove_file(path);
+        }
+        let _ = std::fs::remove_file(self.history_thumb_dir().join(format!("{}.png", entry.view.id)));
+    }
+
+    /// 重建索引文件（仅元数据），先写临时文件再重命名，避免中断损坏
+    fn write_index(&self) {
+        let views: Vec<HistoryItemView> = {
+            let history = self.history.lock().unwrap();
+            history.iter().map(|entry| entry.view.clone()).collect()
+        };
+        let dir = self.history_dir();
+        if let Err(err) = std::fs::create_dir_all(&dir) {
+            tracing::warn!(error = %err, "创建历史目录失败");
+            return;
+        }
+        let bytes = match serde_json::to_vec(&views) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                tracing::warn!(error = %err, "历史索引序列化失败");
+                return;
+            }
+        };
+        let tmp = dir.join("index.json.tmp");
+        if let Err(err) = std::fs::write(&tmp, bytes).and_then(|_| std::fs::rename(&tmp, self.history_index_path())) {
+            tracing::warn!(error = %err, "历史索引写入失败");
+        }
+    }
+
+    /// 启动时加载历史索引，丢弃内容文件缺失的条目
+    fn load_persisted_history(&self) {
+        let index = self.history_index_path();
+        if !index.exists() {
+            return;
+        }
+        let views: Vec<HistoryItemView> = match std::fs::read(&index)
+            .map_err(|err| err.to_string())
+            .and_then(|raw| serde_json::from_slice(&raw).map_err(|err| err.to_string()))
+        {
+            Ok(views) => views,
+            Err(err) => {
+                tracing::warn!(error = %err, "历史索引解析失败，已忽略");
+                return;
+            }
+        };
+        let limit = self.config.lock().unwrap().history_limit as usize;
+        let mut entries: VecDeque<HistoryEntry> = VecDeque::new();
+        let mut stale = false;
+        for view in views {
+            let path = match view.content_type.as_str() {
+                "text" => Some(self.history_text_dir().join(format!("{}.txt", view.id))),
+                "image" => Some(self.history_image_dir().join(format!("{}.png", view.id))),
+                _ => None,
+            };
+            let exists = path.as_ref().map(|path| path.exists()).unwrap_or(false);
+            if !exists || entries.len() >= limit {
+                stale = true;
+                continue;
+            }
+            entries.push_back(HistoryEntry { view, path });
+        }
+        let count = entries.len();
+        *self.history.lock().unwrap() = entries;
+        if stale {
+            self.write_index();
+        }
+        tracing::info!(count, "已加载持久化的剪贴板历史");
+    }
+
+    /// 历史记录占用的磁盘字节数
     pub fn history_cache_usage(&self) -> u64 {
         storage::dir_size(&self.history_dir())
     }
 
-    /// 清空历史记录与磁盘缓存，返回释放的字节数
+    /// 清空历史记录与磁盘文件，返回释放的字节数
     pub fn clear_history(&self) -> u64 {
         let freed = self.history_cache_usage();
-        {
-            let mut history = self.history.lock().unwrap();
-            for entry in history.drain(..) {
-                drop_entry_files(&entry);
-            }
-        }
+        self.history.lock().unwrap().clear();
         let _ = std::fs::remove_dir_all(self.history_dir());
-        if let Err(err) = self.app.emit(EVENT_HISTORY, Vec::<HistoryItemView>::new()) {
-            tracing::warn!(error = %err, "历史记录事件发送失败");
-        }
+        self.emit_history();
         tracing::info!(bytes = freed, "已清空剪贴板历史");
         freed
     }
@@ -471,8 +581,8 @@ impl ClipSync {
             Ok(()) => {
                 self.mark_last_sent(hash);
                 self.emit_activity("sent", text.to_string(), text.len(), None);
-                self.push_history(HistoryEntry {
-                    view: HistoryItemView {
+                self.push_history(
+                    HistoryItemView {
                         id: Uuid::new_v4().to_string(),
                         direction: "sent".to_string(),
                         content_type: "text".to_string(),
@@ -483,9 +593,8 @@ impl ClipSync {
                         timestamp: protocol::now_millis(),
                         thumbnail: None,
                     },
-                    text: Some(text.to_string()),
-                    image: None,
-                });
+                    HistoryContent::Text(text.to_string()),
+                );
             }
             Err(_) => tracing::warn!("剪贴板广播通道已关闭"),
         }
@@ -554,8 +663,8 @@ impl ClipSync {
                     png.len(),
                     None,
                 );
-                self.push_history(HistoryEntry {
-                    view: HistoryItemView {
+                self.push_history(
+                    HistoryItemView {
                         id: Uuid::new_v4().to_string(),
                         direction: "sent".to_string(),
                         content_type: "image".to_string(),
@@ -566,9 +675,8 @@ impl ClipSync {
                         timestamp: protocol::now_millis(),
                         thumbnail: None,
                     },
-                    text: None,
-                    image: Some(ImageStore::Inline(png)),
-                });
+                    HistoryContent::Image(png),
+                );
             }
             Err(_) => tracing::warn!("剪贴板广播通道已关闭"),
         }
@@ -633,8 +741,8 @@ impl ClipSync {
             payload.size,
             Some(from_device_name.to_string()),
         );
-        self.push_history(HistoryEntry {
-            view: HistoryItemView {
+        self.push_history(
+            HistoryItemView {
                 id: Uuid::new_v4().to_string(),
                 direction: "received".to_string(),
                 content_type: "text".to_string(),
@@ -645,9 +753,8 @@ impl ClipSync {
                 timestamp: protocol::now_millis(),
                 thumbnail: None,
             },
-            text: Some(received_text),
-            image: None,
-        });
+            HistoryContent::Text(received_text),
+        );
         self.notify(
             "收到剪贴板文字",
             &format!("来自 {from_device_name} 的文字已写入剪贴板"),
@@ -729,8 +836,8 @@ impl ClipSync {
             meta.size,
             Some(from_device_name.to_string()),
         );
-        self.push_history(HistoryEntry {
-            view: HistoryItemView {
+        self.push_history(
+            HistoryItemView {
                 id: Uuid::new_v4().to_string(),
                 direction: "received".to_string(),
                 content_type: "image".to_string(),
@@ -741,9 +848,8 @@ impl ClipSync {
                 timestamp: protocol::now_millis(),
                 thumbnail: None,
             },
-            text: None,
-            image: Some(ImageStore::Inline(png)),
-        });
+            HistoryContent::Image(png),
+        );
         self.notify(
             "收到剪贴板图片",
             &format!("来自 {from_device_name} 的图片 {width}×{height} 已写入剪贴板"),
@@ -792,78 +898,121 @@ impl ClipSync {
         seen.insert(event_id.to_string(), Instant::now()).is_some()
     }
 
-    pub fn history_views(&self) -> Vec<HistoryItemView> {
-        self.history
-            .lock()
-            .unwrap()
+    /// 分页读取历史记录；缩略图按页生成，避免一次返回大量图片
+    pub fn history_page(&self, offset: usize, limit: usize) -> HistoryPageView {
+        let limit = limit.clamp(1, HISTORY_PAGE_MAX);
+        let (entries, total) = {
+            let history = self.history.lock().unwrap();
+            let entries: Vec<HistoryEntry> = history
+                .iter()
+                .skip(offset)
+                .take(limit)
+                .cloned()
+                .collect();
+            (entries, history.len())
+        };
+        let items = entries
             .iter()
-            .map(|entry| entry.view.clone())
-            .collect()
+            .map(|entry| {
+                let mut view = entry.view.clone();
+                if view.content_type == "image" {
+                    view.thumbnail = self.thumbnail_for(entry);
+                }
+                view
+            })
+            .collect();
+        HistoryPageView { items, total }
     }
 
-    fn push_history(&self, mut entry: HistoryEntry) {
-        if let Some(ImageStore::Inline(png)) = entry.image.as_ref() {
-            entry.view.thumbnail = thumbnail_data_url(png);
-        }
-        if let Some(ImageStore::Inline(png)) = entry.image.take() {
-            entry.image = Some(self.persist_image(&entry.view.id, png));
-        }
-        tracing::debug!(
-            direction = %entry.view.direction,
-            content_type = %entry.view.content_type,
-            "写入同步历史"
-        );
-        {
-            let limit = self.config.lock().unwrap().history_limit as usize;
-            let mut history = self.history.lock().unwrap();
-            history.push_front(entry);
-            while history.len() > limit {
-                if let Some(entry) = history.pop_back() {
-                    drop_entry_files(&entry);
-                }
+    /// 读取历史图片原图，返回可放大的 data URL
+    pub fn history_image(&self, id: &str) -> Result<String, String> {
+        let path = {
+            let history = self.history.lock().unwrap();
+            let entry = history
+                .iter()
+                .find(|entry| entry.view.id == id)
+                .ok_or_else(|| "历史记录不存在".to_string())?;
+            if entry.view.content_type != "image" {
+                return Err("该记录不是图片".to_string());
             }
-            // 图片内存占用超出预算时继续淘汰最旧条目（至少保留一条）
-            while history.len() > 1 && inline_bytes(&history) > HISTORY_MEMORY_BUDGET {
-                if let Some(entry) = history.pop_back() {
-                    drop_entry_files(&entry);
-                }
-            }
-        }
-        if let Err(err) = self.app.emit(EVENT_HISTORY, self.history_views()) {
+            entry
+                .path
+                .clone()
+                .ok_or_else(|| "图片文件已丢失".to_string())?
+        };
+        let png = std::fs::read(&path).map_err(|err| format!("读取图片失败：{err}"))?;
+        Ok(png_data_url(&png))
+    }
+
+    fn emit_history(&self) {
+        let total = self.history.lock().unwrap().len();
+        if let Err(err) = self.app.emit(EVENT_HISTORY, total) {
             tracing::warn!(error = %err, "历史记录事件发送失败");
         }
     }
 
+    fn push_history(&self, view: HistoryItemView, content: HistoryContent) {
+        let path = match &content {
+            HistoryContent::Text(text) => self.write_history_text(&view.id, text),
+            HistoryContent::Image(png) => {
+                let path = self.write_history_image(&view.id, png);
+                self.write_history_thumb(&view.id, png);
+                path
+            }
+        };
+        tracing::debug!(
+            direction = %view.direction,
+            content_type = %view.content_type,
+            "写入同步历史"
+        );
+        let removed: Vec<HistoryEntry> = {
+            let limit = self.config.lock().unwrap().history_limit as usize;
+            let mut history = self.history.lock().unwrap();
+            history.push_front(HistoryEntry { view, path });
+            let start = limit.min(history.len());
+            history.drain(start..).collect()
+        };
+        for entry in &removed {
+            self.remove_entry_files(entry);
+        }
+        self.write_index();
+        self.emit_history();
+    }
+
     /// 重新复制历史条目到系统剪贴板（抑制广播，避免回环）
     pub async fn copy_history_item(&self, id: &str) -> Result<(), String> {
-        let payload = {
+        let found = {
             let history = self.history.lock().unwrap();
             history
                 .iter()
                 .find(|entry| entry.view.id == id)
-                .map(|entry| (entry.text.clone(), entry.image.clone()))
+                .map(|entry| (entry.view.content_type.clone(), entry.path.clone()))
         };
-        let Some((text, image)) = payload else {
+        let Some((content_type, path)) = found else {
             return Err("历史记录不存在".to_string());
+        };
+        let Some(path) = path else {
+            return Err("历史记录内容已丢失".to_string());
         };
 
         self.mark_suppressed();
         let written = tauri::async_runtime::spawn_blocking(move || {
-            if let Some(text) = text {
-                return write_clipboard_text(&text);
-            }
-            if let Some(image) = image {
-                let png = match image {
-                    ImageStore::Inline(png) => Some(png),
-                    ImageStore::File(path) => std::fs::read(path).ok(),
-                };
-                if let Some(png) = png {
-                    if let Ok((width, height, rgba)) = decode_png(&png) {
-                        return write_clipboard_image(width, height, rgba);
+            if content_type == "text" {
+                return match std::fs::read_to_string(&path) {
+                    Ok(text) => write_clipboard_text(&text),
+                    Err(err) => {
+                        tracing::warn!(error = %err, "读取历史文字失败");
+                        false
                     }
-                }
+                };
             }
-            false
+            match std::fs::read(&path)
+                .ok()
+                .and_then(|png| decode_png(&png).ok())
+            {
+                Some((width, height, rgba)) => write_clipboard_image(width, height, rgba),
+                None => false,
+            }
         })
         .await
         .unwrap_or(false);
@@ -1042,26 +1191,8 @@ fn decode_png(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), Box<dyn std::error::E
 
 const THUMBNAIL_MAX: u32 = 160;
 
-/// 删除历史条目对应的落盘图片
-fn drop_entry_files(entry: &HistoryEntry) {
-    if let Some(ImageStore::File(path)) = &entry.image {
-        let _ = std::fs::remove_file(path);
-    }
-}
-
-/// 历史中图片常驻内存的字节数
-fn inline_bytes(history: &VecDeque<HistoryEntry>) -> usize {
-    history
-        .iter()
-        .filter_map(|entry| match &entry.image {
-            Some(ImageStore::Inline(png)) => Some(png.len()),
-            _ => None,
-        })
-        .sum()
-}
-
-/// 生成历史列表用的小图（data URL），避免把原图传给前端
-fn thumbnail_data_url(png: &[u8]) -> Option<String> {
+/// 生成历史列表用的小图（PNG 字节），避免把原图传给前端
+fn thumbnail_png(png: &[u8]) -> Option<Vec<u8>> {
     let (width, height, rgba) = decode_png(png).ok()?;
     let (thumb_w, thumb_h) = fit_thumbnail(width, height, THUMBNAIL_MAX);
     let mut out = vec![0u8; thumb_w as usize * thumb_h as usize * 4];
@@ -1074,10 +1205,13 @@ fn thumbnail_data_url(png: &[u8]) -> Option<String> {
             out[dst..dst + 4].copy_from_slice(&rgba[src..src + 4]);
         }
     }
-    let encoded_png = encode_png(thumb_w, thumb_h, &out).ok()?;
+    encode_png(thumb_w, thumb_h, &out).ok()
+}
+
+fn png_data_url(png: &[u8]) -> String {
     use base64::Engine;
-    let encoded = base64::engine::general_purpose::STANDARD.encode(encoded_png);
-    Some(format!("data:image/png;base64,{encoded}"))
+    let encoded = base64::engine::general_purpose::STANDARD.encode(png);
+    format!("data:image/png;base64,{encoded}")
 }
 
 fn fit_thumbnail(width: u32, height: u32, max: u32) -> (u32, u32) {

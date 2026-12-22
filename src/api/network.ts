@@ -210,7 +210,17 @@ export const clearCache = () => invoke<number>('clear_cache')
 export const setNotifyEnabled = (enabled: boolean) =>
   invoke<boolean>('set_notify_enabled', { enabled })
 
-export const listHistory = () => invoke<HistoryItem[]>('list_history')
+export interface HistoryPage {
+  items: HistoryItem[]
+  /** 历史记录总条数，用于翻页 */
+  total: number
+}
+
+export const historyPage = (offset: number, limit: number) =>
+  invoke<HistoryPage>('history_page', { offset, limit })
+
+/** 读取历史图片原图（data URL），用于点击放大查看 */
+export const historyImage = (id: string) => invoke<string>('history_image', { id })
 
 export const copyHistoryItem = (id: string) =>
   invoke<void>('copy_history_item', { id })

@@ -7,6 +7,7 @@ pub const DEFAULT_TCP_PORT: u16 = 38671;
 pub const DEFAULT_UDP_PORT: u16 = 38672;
 
 /// 本地持久化配置：设备身份、端口与同步开关，不保存剪贴板内容。
+/// 剪贴板历史的文字与图片单独保存在配置目录下的 history 子目录。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     pub device_id: String,

@@ -271,7 +271,7 @@ function testDeviceName(deviceId: string, deviceName: string) {
     <div class="limit-row">
       <div class="switch-text">
         <span class="switch-title">条数上限</span>
-        <span class="switch-desc">超出后自动删除最早记录；大图暂存缓存目录，启动或退出时清理</span>
+        <span class="switch-desc">超出后自动删除最早记录；历史内容持久化保存在本机配置目录</span>
       </div>
       <div class="limit-control">
         <input
@@ -329,7 +329,7 @@ function testDeviceName(deviceId: string, deviceName: string) {
         <span class="switch-desc">
           {{
             cacheStatus ||
-            `历史图片与传输临时文件共占用 ${formatSize(net.cacheUsage)}，清理会同时清空剪贴板历史`
+            `历史记录与传输临时文件共占用 ${formatSize(net.cacheUsage)}，清理会同时清空剪贴板历史`
           }}
         </span>
       </div>

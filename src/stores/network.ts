@@ -18,6 +18,9 @@ import type {
 /** 传输条目：在进度事件基础上附加实时速率（字节/秒） */
 export type TransferView = TransferProgress & { speed: number }
 
+/** 历史记录每页条数 */
+export const HISTORY_PAGE_SIZE = 20
+
 export const useNetworkStore = defineStore('network', () => {
   const local = ref<LocalInfo | null>(null)
   const devices = ref<Device[]>([])
@@ -25,6 +28,10 @@ export const useNetworkStore = defineStore('network', () => {
   const inbox = ref<TestMessage[]>([])
   const activities = ref<ClipboardActivity[]>([])
   const history = ref<HistoryItem[]>([])
+  /** 历史记录总条数 */
+  const historyTotal = ref(0)
+  /** 历史记录当前页码，从 1 开始 */
+  const historyPageNo = ref(1)
   const droppedPaths = ref<string[]>([])
   const offers = ref<ShareOffer[]>([])
   const transfers = ref<Record<string, TransferView>>({})
@@ -49,11 +56,29 @@ export const useNetworkStore = defineStore('network', () => {
     devices.value = await api.listDevices()
     pending.value = await api.listPendingPairings()
     offers.value = await api.listShareOffers()
-    history.value = await api.listHistory()
+    await loadHistory(1)
     settings.value = await api.getSyncSettings()
     notifyEnabled.value = await api.getNotifyEnabled()
     defaultSaveDir.value = await api.getDefaultSaveDir()
     await refreshCacheInfo()
+  }
+
+  /** 分页加载历史记录；传入页码，从 1 开始 */
+  async function loadHistory(page = historyPageNo.value) {
+    const target = Math.max(1, page)
+    const result = await api.historyPage((target - 1) * HISTORY_PAGE_SIZE, HISTORY_PAGE_SIZE)
+    history.value = result.items
+    historyTotal.value = result.total
+    historyPageNo.value = target
+    // 记录变少时回退到最后一页，避免停留在空白页
+    if (!result.items.length && target > 1) {
+      await loadHistory(target - 1)
+    }
+  }
+
+  /** 读取历史图片原图（data URL） */
+  async function loadHistoryImage(id: string) {
+    return api.historyImage(id)
   }
 
   async function refreshCacheInfo() {
@@ -80,8 +105,9 @@ export const useNetworkStore = defineStore('network', () => {
       activities.value.unshift(event.payload)
       activities.value = activities.value.slice(0, 20)
     })
-    await listen<HistoryItem[]>('history-updated', (event) => {
-      history.value = event.payload
+    await listen<number>('history-updated', () => {
+      // 后端只推送总条数，列表按当前页重新拉取
+      void loadHistory()
     })
     await listen<SyncSettings>('sync-settings-updated', (event) => {
       settings.value = event.payload
@@ -125,9 +151,20 @@ export const useNetworkStore = defineStore('network', () => {
         event.payload.status === 'cancelled'
       ) {
         const next = { ...transfers.value }
-        delete next[key]
+        if (event.payload.fileId) {
+          delete next[key]
+          transferSamples.delete(key)
+        } else {
+          // 整单取消/失败时不带 fileId，需要清掉该共享下所有进度条目
+          const prefix = event.payload.shareId + ':'
+          for (const transferKey of Object.keys(next)) {
+            if (transferKey.startsWith(prefix)) {
+              delete next[transferKey]
+              transferSamples.delete(transferKey)
+            }
+          }
+        }
         transfers.value = next
-        transferSamples.delete(key)
       }
     })
     await refresh()
@@ -215,13 +252,11 @@ export const useNetworkStore = defineStore('network', () => {
     cacheDir.value = info.dir
     cacheDirCustom.value = info.custom
     cacheUsage.value = info.usage
-    // 切换缓存目录会清空历史记录
-    history.value = await api.listHistory()
   }
 
   async function clearCache() {
     const freed = await api.clearCache()
-    history.value = await api.listHistory()
+    await loadHistory(1)
     await refreshCacheInfo()
     return freed
   }
@@ -250,6 +285,8 @@ export const useNetworkStore = defineStore('network', () => {
     inbox,
     activities,
     history,
+    historyTotal,
+    historyPageNo,
     droppedPaths,
     offers,
     transfers,
@@ -282,6 +319,8 @@ export const useNetworkStore = defineStore('network', () => {
     setCacheDir,
     clearCache,
     copyHistory,
+    loadHistory,
+    loadHistoryImage,
     setHistoryLimit,
     setAlias,
     setDropped

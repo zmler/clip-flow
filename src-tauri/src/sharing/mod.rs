@@ -588,8 +588,9 @@ impl Sharing {
         }
 
         let Some(device_id) = device_id else {
+            // 对端已先取消时本地状态可能已清理，视为已完成，避免界面报错
             if cancelled_downloads.is_empty() && outgoing_files.is_empty() {
-                return Err("共享不存在或已结束".to_string());
+                tracing::debug!(share_id, "取消请求对应的共享已结束");
             }
             return Ok(());
         };
@@ -932,26 +933,54 @@ impl Sharing {
         };
         let cancelled = payload.message.contains("取消");
         self.mark_cancelled(&share_id, payload.file_id.as_deref());
-        {
+        // 取出受影响的文件（含文件名），按文件逐条发状态，对端才能清理对应进度并显示具体文件
+        let affected: Vec<(String, String)> = {
             let mut outgoing = self.outgoing.lock().unwrap();
-            match payload.file_id.as_deref() {
+            match payload.file_id.clone() {
                 Some(file_id) => {
+                    let mut found = Vec::new();
                     if let Some(share) = outgoing.get_mut(&share_id) {
-                        share.files.retain(|file| file.meta.file_id != file_id);
+                        if let Some(index) = share
+                            .files
+                            .iter()
+                            .position(|file| file.meta.file_id == file_id)
+                        {
+                            let file = share.files.remove(index);
+                            found.push((file.meta.file_id.clone(), file.meta.name.clone()));
+                        }
                     }
+                    found
                 }
-                None => {
-                    outgoing.remove(&share_id);
-                }
+                None => match outgoing.remove(&share_id) {
+                    Some(share) => share
+                        .files
+                        .iter()
+                        .map(|file| (file.meta.file_id.clone(), file.meta.name.clone()))
+                        .collect(),
+                    None => Vec::new(),
+                },
             }
+        };
+        let status = if cancelled { "cancelled" } else { "failed" };
+        if affected.is_empty() {
+            self.emit_status(
+                &share_id,
+                payload.file_id,
+                None,
+                status,
+                Some(payload.message),
+            );
+            return;
         }
-        self.emit_status(
-            &share_id,
-            payload.file_id,
-            None,
-            if cancelled { "cancelled" } else { "failed" },
-            Some(payload.message),
-        );
+        for (file_id, name) in affected {
+            self.emit_status(
+                &share_id,
+                Some(file_id),
+                Some(name),
+                status,
+                Some(payload.message.clone()),
+            );
+        }
     }
 }
 
