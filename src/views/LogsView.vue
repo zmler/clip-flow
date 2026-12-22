@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import {
-  clearCrashLog,
+  clearLogs,
   openLogDir,
   readDiagnosticLogs,
   type DiagnosticLogs
@@ -49,11 +49,11 @@ async function load() {
   }
 }
 
-async function clearCrash() {
+async function clearAll() {
   actionError.value = ''
   clearing.value = true
   try {
-    await clearCrashLog()
+    await clearLogs()
     await load()
   } catch (err) {
     actionError.value = String(err)
@@ -98,12 +98,11 @@ onMounted(load)
         {{ loading ? '刷新中…' : '刷新' }}
       </button>
       <button
-        v-if="crashEntries.length"
         class="btn danger"
         :disabled="clearing"
-        @click="clearCrash"
+        @click="clearAll"
       >
-        {{ clearing ? '清空中…' : '清空崩溃日志' }}
+        {{ clearing ? '清理中…' : '清理全部日志' }}
       </button>
       <button class="btn ghost" @click="openDir">打开日志目录</button>
     </div>

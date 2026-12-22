@@ -111,7 +111,7 @@ pub fn run() {
             commands::get_notify_enabled,
             commands::set_notify_enabled,
             commands::read_diagnostic_logs,
-            commands::clear_crash_log,
+            commands::clear_logs,
             commands::open_log_dir
         ])
         .on_window_event(|window, event| {

@@ -1118,7 +1118,20 @@ fn read_clipboard_content(text_enabled: bool, image_enabled: bool) -> LocalConte
     }
 
     if image_enabled {
-        if let Some(image) = read_clipboard_image() {
+        // 1) 标准路径：arboard 内置 get_image，覆盖 CF_BITMAP / CF_DIB / CF_DIBV5 / CF_ENHMETAFILE
+        if let Ok(mut clipboard) = arboard::Clipboard::new() {
+            if let Ok(image) = clipboard.get_image() {
+                return LocalContent::Image(image);
+            }
+        }
+
+        // 2) 兜底：直接读 CF_DIBV5 / CF_DIB 原始字节，自行解析（扩展 BI_BITFIELDS 支持）
+        if let Some(image) = read_clipboard_dib_fallback() {
+            return LocalContent::Image(image);
+        }
+
+        // 3) 兜底：CF_BITMAP → GetDIBits → BMP（clipboard-win Bitmap 格式）
+        if let Some(image) = read_bitmap_fallback() {
             return LocalContent::Image(image);
         }
     }
@@ -1127,55 +1140,80 @@ fn read_clipboard_content(text_enabled: bool, image_enabled: bool) -> LocalConte
 
 /// 直接读取剪贴板中的 CF_DIBV5 / CF_DIB 原始字节并自行解析为 RGBA。
 /// 不再经由第三方位图解码器，避免其对异常位图数据越界访问导致闪退（如微信「复制图片」）
-fn read_clipboard_image() -> Option<arboard::ImageData<'static>> {
-    use windows_sys::Win32::System::DataExchange::GetClipboardData;
+fn read_clipboard_dib_fallback() -> Option<arboard::ImageData<'static>> {
+    use windows_sys::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
     use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 
     const CF_DIB: u32 = 8;
     const CF_DIBV5: u32 = 17;
 
-    // clipboard-win 的 Clipboard 守卫负责打开剪贴板并在返回时关闭
-    let _clipboard = match clipboard_win::Clipboard::new() {
-        Ok(clipboard) => clipboard,
+    if unsafe { OpenClipboard(0 as _) } == 0 {
+        return None;
+    }
+    let result = (|| -> Option<arboard::ImageData<'static>> {
+        for format in [CF_DIBV5, CF_DIB] {
+            if !clipboard_win::raw::is_format_avail(format) {
+                continue;
+            }
+            let handle = unsafe { GetClipboardData(format) };
+            if handle.is_null() {
+                continue;
+            }
+            let size = unsafe { GlobalSize(handle) };
+            let data = unsafe { GlobalLock(handle) };
+            if data.is_null() {
+                continue;
+            }
+            let bytes = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), size) }.to_vec();
+            unsafe { GlobalUnlock(handle) };
+            match decode_dib(&bytes) {
+                Ok((width, height, rgba)) => {
+                    return Some(arboard::ImageData {
+                        width,
+                        height,
+                        bytes: std::borrow::Cow::Owned(rgba),
+                    });
+                }
+                Err(err) => {
+                    tracing::debug!(format, error = %err, "剪贴板 DIB 解析失败");
+                }
+            }
+        }
+        None
+    })();
+    unsafe { CloseClipboard() };
+    result
+}
+
+/// CF_BITMAP 兜底路径：clipboard_win 读取后返回 BMP（BI_RGB / BI_BITFIELDS）
+fn read_bitmap_fallback() -> Option<arboard::ImageData<'static>> {
+    use clipboard_win::{formats, get_clipboard};
+
+    let bmp: Vec<u8> = match get_clipboard(formats::Bitmap) {
+        Ok(bytes) => bytes,
         Err(err) => {
-            tracing::debug!(error = %err, "打开剪贴板失败");
+            tracing::debug!(error = %err, "剪贴板位图兜底读取失败");
             return None;
         }
     };
-    for format in [CF_DIBV5, CF_DIB] {
-        if !clipboard_win::raw::is_format_avail(format) {
-            continue;
-        }
-        let handle = unsafe { GetClipboardData(format) };
-        if handle.is_null() {
-            continue;
-        }
-        let size = unsafe { GlobalSize(handle) };
-        let data = unsafe { GlobalLock(handle) };
-        if data.is_null() {
-            continue;
-        }
-        let bytes = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), size) }.to_vec();
-        unsafe { GlobalUnlock(handle) };
-        match decode_dib(&bytes) {
-            Ok((width, height, rgba)) => {
-                return Some(arboard::ImageData {
-                    width,
-                    height,
-                    bytes: std::borrow::Cow::Owned(rgba),
-                });
-            }
-            Err(err) => {
-                tracing::debug!(format, error = %err, "剪贴板位图解析失败");
-            }
+    match decode_bmp(&bmp) {
+        Ok((width, height, rgba)) => Some(arboard::ImageData {
+            width,
+            height,
+            bytes: std::borrow::Cow::Owned(rgba),
+        }),
+        Err(err) => {
+            tracing::warn!(error = %err, "剪贴板位图兜底解码失败");
+            None
         }
     }
-    None
 }
 
-/// 解析剪贴板原始 DIB（BITMAPINFOHEADER + 像素数据），仅支持 24/32 位非压缩位图。
-/// 与 BMP 文件不同，DIB 没有 14 字节文件头，像素区偏移由头部信息推算，
-/// 全程使用安全代码并校验长度边界
+/// 解析剪贴板原始 DIB（BITMAPINFOHEADER + 像素数据）为 RGBA。
+/// 支持 BI_RGB(0)、BI_BITFIELDS(3)；BI_BITFIELDS 掩码位于
+/// - 40 字节头后 12 字节（RGB 掩码）
+/// - V4(108)/V5(124) 头内置
+/// 全程安全代码 + checked 运算 + 边界校验
 fn decode_dib(dib: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
     if dib.len() < 40 {
         return Err("DIB 数据长度不足".to_string());
@@ -1185,28 +1223,69 @@ fn decode_dib(dib: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
     let height = i32::from_le_bytes(dib[8..12].try_into().unwrap());
     let bpp = u16::from_le_bytes(dib[14..16].try_into().unwrap());
     let compression = u32::from_le_bytes(dib[16..20].try_into().unwrap());
-    let colors_used = u32::from_le_bytes(dib[32..36].try_into().unwrap()) as usize;
 
-    if width <= 0 || height == 0 || !matches!(bpp, 24 | 32) {
+    if width <= 0 || height == 0 || !matches!(bpp, 16 | 24 | 32) {
         return Err(format!(
             "不支持的 DIB 格式 width={width} height={height} bpp={bpp}"
         ));
     }
-    // BI_RGB(0)；BI_BITFIELDS(3) 仅支持 32 位，且掩码在 40 字节头之后或已包含在 V4/V5 头内
-    if compression != 0 && !(compression == 3 && bpp == 32 && header_size >= 40) {
+    if compression != 0 && compression != 3 {
         return Err(format!("不支持的压缩类型 compression={compression}"));
     }
 
+    let (r_mask, g_mask, b_mask, a_mask) = match compression {
+        0 => match bpp {
+            24 => (0xFF0000, 0x00FF00, 0x0000FF, 0x00000000),
+            32 => (0x00FF0000, 0x0000FF00, 0x000000FF, 0xFF000000),
+            16 => (0x7C00, 0x03E0, 0x001F, 0x0000), // 5-6-5
+            _ => return Err("BI_RGB 仅支持 16/24/32 位".to_string()),
+        },
+        3 => {
+            // BI_BITFIELDS：掩码来源取决于头长
+            let mask_start = if header_size <= 40 {
+                40usize
+            } else if header_size >= 108 {
+                // V4/V5 头内位于 offset 56
+                56usize
+            } else {
+                return Err(format!("未知 BI_BITFIELDS 头长 {header_size}").to_string());
+            };
+            if mask_start.saturating_add(12) > dib.len() {
+                return Err("BI_BITFIELDS 掩码数据不足".to_string());
+            }
+            let r = u32::from_le_bytes(dib[mask_start..mask_start + 4].try_into().unwrap());
+            let g = u32::from_le_bytes(
+                dib[mask_start + 4..mask_start + 8].try_into().unwrap(),
+            );
+            let b = u32::from_le_bytes(
+                dib[mask_start + 8..mask_start + 12].try_into().unwrap(),
+            );
+            let a = if header_size >= 108 {
+                // V4/V5 头 +4 字节 alpha mask
+                if dib.len() >= mask_start + 16 {
+                    u32::from_le_bytes(
+                        dib[mask_start + 12..mask_start + 16].try_into().unwrap(),
+                    )
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+            (r, g, b, a)
+        }
+        _ => unreachable!(),
+    };
+
     let w = width as usize;
     let h = height.unsigned_abs() as usize;
-    let byte_per_pixel = bpp as usize / 8;
     let row_size = ((w.saturating_mul(bpp as usize).saturating_add(31)) / 32).saturating_mul(4);
-    let pixel_offset = header_size
-        .saturating_add(if compression == 3 && header_size == 40 { 12 } else { 0 })
-        .saturating_add(colors_used.saturating_mul(4));
-    let rgba_len = w
+    let pixel_offset = header_size;
+    let total_pixels = w
         .checked_mul(h)
-        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or_else(|| "图片尺寸超出处理上限".to_string())?;
+    let rgba_len = total_pixels
+        .checked_mul(4)
         .ok_or_else(|| "图片尺寸超出处理上限".to_string())?;
     if rgba_len > MAX_IMAGE_RGBA_BYTES {
         return Err("图片尺寸超出处理上限".to_string());
@@ -1216,34 +1295,127 @@ fn decode_dib(dib: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
     }
 
     let mut rgba = vec![0u8; rgba_len];
-    let mut has_alpha = false;
     for y in 0..h {
-        // height 为正时行序自底向上，需要翻转
         let src_y = if height > 0 { h - 1 - y } else { y };
         let src_row = pixel_offset + src_y * row_size;
         for x in 0..w {
-            let px = src_row + x * byte_per_pixel;
+            let bit_offset = x * bpp as usize;
+            let byte_start = src_row + (bit_offset / 8);
             let dst = (y * w + x) * 4;
-            rgba[dst] = dib[px + 2];
-            rgba[dst + 1] = dib[px + 1];
-            rgba[dst + 2] = dib[px];
-            if bpp == 32 {
-                let alpha = dib[px + 3];
+            let raw = match bpp {
+                16 => {
+                    let bytes = [dib[byte_start], dib[byte_start + 1]];
+                    u16::from_le_bytes(bytes) as u32
+                }
+                24 => {
+                    let bytes = [dib[byte_start], dib[byte_start + 1], dib[byte_start + 2]];
+                    u32::from_le_bytes([bytes[0], bytes[1], bytes[2], 0])
+                }
+                32 => {
+                    let bytes = [
+                        dib[byte_start],
+                        dib[byte_start + 1],
+                        dib[byte_start + 2],
+                        dib[byte_start + 3],
+                    ];
+                    u32::from_le_bytes(bytes)
+                }
+                _ => continue,
+            };
+            rgba[dst] = channel(raw, r_mask);
+            rgba[dst + 1] = channel(raw, g_mask);
+            rgba[dst + 2] = channel(raw, b_mask);
+            rgba[dst + 3] = if a_mask != 0 {
+                channel(raw, a_mask)
+            } else {
+                255
+            };
+        }
+    }
+    Ok((w, h, rgba))
+}
+
+/// 从位掩码中提取 8 位通道值
+fn channel(raw: u32, mask: u32) -> u8 {
+    if mask == 0 {
+        return 0;
+    }
+    let count = mask.count_ones();
+    let shift = mask.trailing_zeros();
+    let value = (raw & mask) >> shift;
+    if count >= 8 {
+        value as u8
+    } else {
+        // 位深 < 8，扩展到 8 位：value * 255 / (2^count - 1)
+        let max = (1u32 << count) - 1;
+        ((value * 255 + max / 2) / max) as u8
+    }
+}
+
+/// 解析 clipboard-win 输出的 BMP（BI_RGB / BI_BITFIELDS，24/32 位）为 RGBA
+fn decode_bmp(bmp: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
+    if bmp.len() < 54 || &bmp[0..2] != b"BM" {
+        return Err("不是有效的 BMP 数据".to_string());
+    }
+    let off_bits = u32::from_le_bytes(bmp[10..14].try_into().unwrap()) as usize;
+    let width = i32::from_le_bytes(bmp[18..22].try_into().unwrap());
+    let height = i32::from_le_bytes(bmp[22..26].try_into().unwrap());
+    let bpp = u16::from_le_bytes(bmp[28..30].try_into().unwrap());
+    let compression = u32::from_le_bytes(bmp[30..34].try_into().unwrap());
+    let header_size = u32::from_le_bytes(bmp[34..38].try_into().unwrap()) as usize;
+
+    if width <= 0 || height == 0 || !matches!(bpp, 24 | 32) {
+        return Err(format!(
+            "不支持的位图格式 width={width} height={height} bpp={bpp}"
+        ));
+    }
+    if compression != 0 && !(compression == 3 && bpp == 32) {
+        return Err(format!("不支持的压缩类型 compression={compression}"));
+    }
+
+    let w = width as usize;
+    let h = height.unsigned_abs() as usize;
+    let byte_per_pixel = bpp as usize / 8;
+    let row_size = ((w.saturating_mul(bpp as usize).saturating_add(31)) / 32).saturating_mul(4);
+    if off_bits.saturating_add(row_size.saturating_mul(h)) > bmp.len() {
+        return Err("BMP 像素数据长度不足".to_string());
+    }
+
+    let mut rgba = vec![0u8; w * h * 4];
+    for y in 0..h {
+        let src_y = if height > 0 { h - 1 - y } else { y };
+        let src = off_bits + src_y * row_size;
+        for x in 0..w {
+            let px = src + x * byte_per_pixel;
+            let dst = (y * w + x) * 4;
+            rgba[dst] = bmp[px + 2];
+            rgba[dst + 1] = bmp[px + 1];
+            rgba[dst + 2] = bmp[px];
+            rgba[dst + 3] = if bpp == 32 { bmp[px + 3] } else { 255 };
+        }
+    }
+    // 32 位 BMP 常见 alpha 全 0，统一按不透明处理
+    if bpp == 32 {
+        let mut has_alpha = false;
+        for y in 0..h {
+            for x in 0..w {
+                let alpha = rgba[(y * w + x) * 4 + 3];
                 if alpha != 0 {
                     has_alpha = true;
+                    break;
                 }
-                rgba[dst + 3] = alpha;
-            } else {
-                rgba[dst + 3] = 255;
+            }
+            if has_alpha {
+                break;
+            }
+        }
+        if !has_alpha {
+            for alpha in rgba.iter_mut().skip(3).step_by(4) {
+                *alpha = 255;
             }
         }
     }
-    // 剪贴板位图常见 alpha 全为 0，统一按不透明处理
-    if bpp == 32 && !has_alpha {
-        for alpha in rgba.iter_mut().skip(3).step_by(4) {
-            *alpha = 255;
-        }
-    }
+    let _ = header_size;
     Ok((w, h, rgba))
 }
 

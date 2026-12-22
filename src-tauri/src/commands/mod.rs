@@ -365,20 +365,38 @@ pub async fn read_diagnostic_logs(app: tauri::AppHandle) -> Result<DiagnosticLog
     })
 }
 
-/// 清空崩溃日志
+/// 截断指定日志文件；文件不存在或被独占打开时回退为删除
+fn truncate_or_remove(path: &std::path::Path) -> std::io::Result<()> {
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(path)
+    {
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        // 截断失败（常见于文件被独占打开）时回退为删除 + 重建空文件
+        Err(_) => match std::fs::remove_file(path) {
+            Ok(()) => std::fs::File::create(path).map(|_| ()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err),
+        },
+    }
+}
+
+/// 清空崩溃日志与运行日志
 #[tauri::command]
-pub async fn clear_crash_log(app: tauri::AppHandle) -> Result<(), String> {
+pub async fn clear_logs(app: tauri::AppHandle) -> Result<(), String> {
     use tauri::Manager;
 
     let log_dir = app
         .path()
         .app_log_dir()
         .map_err(|err| format!("定位日志目录失败：{err}"))?;
-    match std::fs::remove_file(log_dir.join("crash.log")) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(format!("清空崩溃日志失败：{err}")),
-    }
+    truncate_or_remove(&log_dir.join("crash.log"))
+        .map_err(|err| format!("清空崩溃日志失败：{err}"))?;
+    truncate_or_remove(&log_dir.join("clipflow.log"))
+        .map_err(|err| format!("清空运行日志失败：{err}"))?;
+    Ok(())
 }
 
 /// 在资源管理器中打开日志目录

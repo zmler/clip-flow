@@ -244,6 +244,6 @@ export interface DiagnosticLogs {
 
 export const readDiagnosticLogs = () => invoke<DiagnosticLogs>('read_diagnostic_logs')
 
-export const clearCrashLog = () => invoke<void>('clear_crash_log')
+export const clearLogs = () => invoke<void>('clear_logs')
 
 export const openLogDir = () => invoke<void>('open_log_dir')
