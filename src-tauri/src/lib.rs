@@ -103,6 +103,9 @@ pub fn run() {
             commands::get_default_save_dir,
             commands::set_default_save_dir,
             commands::clear_transfer_cache,
+            commands::get_cache_info,
+            commands::set_cache_dir,
+            commands::clear_cache,
             commands::get_notify_enabled,
             commands::set_notify_enabled
         ])

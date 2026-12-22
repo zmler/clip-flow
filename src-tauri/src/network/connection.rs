@@ -14,7 +14,9 @@ use super::protocol::{
     MSG_SHARE_OFFER, MSG_SHARE_REJECT, MSG_TEST, MSG_TRANSFER_COMPLETE, PROTOCOL_NAME,
     PROTOCOL_VERSION,
 };
-use super::{NetworkManager, PairDecision, PendingPairing, TrustCheck};
+use super::{
+    NetworkManager, PairDecision, PendingPairing, TrustCheck, CONTROL_QUEUE, DATA_QUEUE,
+};
 use crate::device::DeviceInfo;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,11 +45,19 @@ pub async fn handle_connection<S>(
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let (mut reader, mut writer) = tokio::io::split(stream);
-    let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    // 控制消息与文件块分队列：控制优先，文件块队列有界以形成发送背压
+    let (control_tx, mut control_rx) = mpsc::channel::<Vec<u8>>(CONTROL_QUEUE);
+    let (data_tx, mut data_rx) = mpsc::channel::<Vec<u8>>(DATA_QUEUE);
 
     // 单写任务串行发送，避免多任务写帧交错
     let writer_task = tokio::spawn(async move {
-        while let Some(bytes) = rx.recv().await {
+        loop {
+            let bytes = tokio::select! {
+                biased;
+                Some(bytes) = control_rx.recv() => bytes,
+                Some(bytes) = data_rx.recv() => bytes,
+                else => break,
+            };
             if let Err(err) = writer.write_all(&bytes).await {
                 tracing::debug!(error = %err, "连接写入失败，结束写任务");
                 break;
@@ -57,7 +67,11 @@ pub async fn handle_connection<S>(
     });
 
     let hello = manager.hello_payload();
-    if tx.send(manager.build_frame(MSG_HELLO, &hello)).is_err() {
+    if control_tx
+        .send(manager.build_frame(MSG_HELLO, &hello))
+        .await
+        .is_err()
+    {
         writer_task.abort();
         return;
     }
@@ -116,7 +130,7 @@ pub async fn handle_connection<S>(
                                 TrustCheck::Trusted => {
                                     let id = Uuid::new_v4();
                                     if !manager
-                                        .register_peer(device.clone(), remote_addr, direction, tx.clone(), id)
+                                        .register_peer(device.clone(), remote_addr, direction, control_tx.clone(), data_tx.clone(), id)
                                         .await
                                     {
                                         tracing::warn!(device = %device.device_name, "设备已存在连接，关闭重复连接");
@@ -145,7 +159,9 @@ pub async fn handle_connection<S>(
                                     manager.emit_pending().await;
                                     // 由接收方发起正式配对请求，发起方等待确认
                                     if direction == Direction::Inbound {
-                                        let _ = tx.send(manager.empty_frame(MSG_PAIR_REQUEST));
+                                        let _ = control_tx
+                                            .send(manager.empty_frame(MSG_PAIR_REQUEST))
+                                            .await;
                                     }
                                     tracing::info!(device = %device.device_name, "未配对设备请求连接，等待用户确认");
                                 }
@@ -163,7 +179,9 @@ pub async fn handle_connection<S>(
 
                         if frame.header.message_type == MSG_HELLO && !ack_sent {
                             ack_sent = true;
-                            let _ = tx.send(manager.build_frame(MSG_HELLO_ACK, &hello));
+                            let _ = control_tx
+                                .send(manager.build_frame(MSG_HELLO_ACK, &hello))
+                                .await;
                         }
                         if paired {
                             manager.touch(&payload.device_id).await;
@@ -178,7 +196,7 @@ pub async fn handle_connection<S>(
                                 manager.save_trusted(&device, &peer_fingerprint, remote_addr).await;
                                 if let Some(id) = conn_id {
                                     if manager
-                                        .register_peer(device.clone(), remote_addr, direction, tx.clone(), id)
+                                        .register_peer(device.clone(), remote_addr, direction, control_tx.clone(), data_tx.clone(), id)
                                         .await
                                     {
                                         paired = true;
@@ -345,13 +363,15 @@ pub async fn handle_connection<S>(
                             manager.save_trusted(&device, &peer_fingerprint, remote_addr).await;
                             if let Some(id) = conn_id {
                                 if manager
-                                    .register_peer(device.clone(), remote_addr, direction, tx.clone(), id)
+                                    .register_peer(device.clone(), remote_addr, direction, control_tx.clone(), data_tx.clone(), id)
                                     .await
                                 {
                                     paired = true;
                                 }
                             }
-                            let _ = tx.send(manager.empty_frame(MSG_PAIR_ACCEPT));
+                            let _ = control_tx
+                                .send(manager.empty_frame(MSG_PAIR_ACCEPT))
+                                .await;
                             manager.remove_pending(&device.device_id, conn_id).await;
                             manager.emit_pending().await;
                             manager.emit_devices().await;
@@ -360,7 +380,9 @@ pub async fn handle_connection<S>(
                     }
                     Some(PairDecision::Reject) => {
                         if let Some(device) = info.as_ref() {
-                            let _ = tx.send(manager.empty_frame(MSG_PAIR_REJECT));
+                            let _ = control_tx
+                                .send(manager.empty_frame(MSG_PAIR_REJECT))
+                                .await;
                             manager.remove_pending(&device.device_id, conn_id).await;
                             manager.emit_pending().await;
                             tracing::info!(device = %device.device_name, "本机拒绝配对，关闭连接");

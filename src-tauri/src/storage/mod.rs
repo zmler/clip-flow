@@ -28,6 +28,9 @@ pub struct AppConfig {
     /// 默认保存位置：设置后接收文件自动保存到该目录，无需手动确认
     #[serde(default)]
     pub default_save_dir: Option<String>,
+    /// 缓存根目录；为空时使用系统临时目录下的 clipflow
+    #[serde(default)]
+    pub cache_dir: Option<String>,
 }
 
 impl AppConfig {
@@ -43,6 +46,7 @@ impl AppConfig {
             history_limit: 100,
             notify_enabled: true,
             default_save_dir: None,
+            cache_dir: None,
         }
     }
 }
@@ -88,4 +92,24 @@ fn default_device_name() -> String {
         .ok()
         .filter(|name| !name.trim().is_empty())
         .unwrap_or_else(|| "ClipFlow 设备".to_string())
+}
+
+/// 统计目录（含子项）占用字节数
+pub fn dir_size(path: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(path) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        let meta = match entry.metadata() {
+            Ok(meta) => meta,
+            Err(_) => continue,
+        };
+        if meta.is_dir() {
+            total += dir_size(&entry.path());
+        } else {
+            total += meta.len();
+        }
+    }
+    total
 }

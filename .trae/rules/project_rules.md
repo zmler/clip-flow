@@ -26,7 +26,7 @@
 - 消息类型：hello / hello_ack、pair_request / pair_accept、heartbeat、clipboard.text、clipboard.image、share.offer / share.accept / share.reject / file_chunk / transfer.complete / error。
 - 分享流程：offer 只发清单（文件名、大小、Hash、分享 ID、可选相对路径），接收方确认（share.accept，v1 已合并原 download_request 语义）后才传字节；接收端写临时文件 → 校验 BLAKE3 → 按相对路径建子目录并移动到用户目录（相对路径需过滤 `..` 等穿越段）。
 - 多网卡：枚举并展示全部 IPv4，监听所有接口，发现报文经各有效接口发送；连接失败时轮询已保存的其他地址。
-- 限制（可配置）：文字 5 MiB、图片 20 MiB、单文件 2 GiB、单次最多 200 个文件（文件夹递归展开）、单次总计 8 GiB；超限提示并跳过，不得崩溃。
+- 限制（可配置）：文字 5 MiB、图片 20 MiB、单次最多 200 个文件（文件夹递归展开）；文件大小不设硬上限，改为按目标磁盘剩余空间预检（需求 ×1.1 + 1 GiB 余量），不足时提示并跳过，不得崩溃。
 
 ## 目录结构约束
 `src/{components,views,stores,api}`；`src-tauri/src/{commands,app,network,device,sync,sharing,storage,security}`（剪贴板监听与读写由 `sync` 承担）。新增模块须落入既有边界，不随意新建顶层目录。

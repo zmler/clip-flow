@@ -68,7 +68,9 @@ async function copyItem(item: HistoryItem) {
       <span>复制文字或图片后，记录会按时间显示在这里，点击「复制」可重新写入剪贴板。</span>
     </div>
 
-    <p class="hint">历史记录仅保留在本次运行内存中，退出应用后清空，不会写入磁盘。</p>
+    <p class="hint">
+      历史记录不做持久化保存：文字与小图驻留内存，较大的图片暂存在缓存目录，启动或退出时清理。
+    </p>
   </section>
 </template>
 

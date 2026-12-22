@@ -14,12 +14,14 @@ use crate::network::protocol::{
     MSG_SHARE_OFFER, MSG_SHARE_REJECT, MSG_TRANSFER_COMPLETE,
 };
 use crate::network::NetworkManager;
+use crate::storage;
 use crate::sync::ClipSync;
 
 pub const MAX_SHARE_FILES: usize = 200;
-pub const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
-/// 单次分享的总大小上限（文件夹展开后累加）
-pub const MAX_SHARE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+/// 接收临时文件目录（位于保存目录内，与目标同卷，完成后 rename 即完成）
+const PARTIAL_DIR: &str = ".clipflow-part";
+/// 旧版本使用的集中式接收缓存目录，仅用于清理残留
+const LEGACY_RECV_DIR: &str = "clipflow-recv";
 const CHUNK_SIZE: usize = 256 * 1024;
 const PROGRESS_STEP: u64 = 1024 * 1024;
 
@@ -97,18 +99,24 @@ pub struct Sharing {
     downloads: Mutex<HashMap<(String, String), DownloadState>>,
     /// 已取消的传输；file_id 为空表示整个共享已取消
     cancelled: Mutex<HashSet<(String, String)>>,
+    /// 各共享的临时目录，用于清理取消或异常退出留下的残片
+    partial_dirs: Mutex<HashMap<String, PathBuf>>,
 }
 
 impl Sharing {
     pub fn new(app: AppHandle, clip_sync: Arc<ClipSync>) -> Self {
-        Self {
+        let sharing = Self {
             app,
             clip_sync,
             incoming: Mutex::new(HashMap::new()),
             outgoing: Mutex::new(HashMap::new()),
             downloads: Mutex::new(HashMap::new()),
             cancelled: Mutex::new(HashSet::new()),
-        }
+            partial_dirs: Mutex::new(HashMap::new()),
+        };
+        // 上次运行异常退出时可能留下未完成的临时目录，启动时统一清理
+        sharing.cleanup_stale_partials();
+        sharing
     }
 
     pub fn offer_views(&self) -> Vec<ShareOfferView> {
@@ -133,9 +141,22 @@ impl Sharing {
         }
     }
 
-    /// 清理传输缓存：删除临时目录中不属于进行中传输的残留文件，返回释放的字节数
+    /// 当前传输缓存占用（进行中的临时目录 + 旧版本残留）
+    pub fn cache_usage(&self) -> u64 {
+        let dirs: Vec<PathBuf> = self
+            .partial_dirs
+            .lock()
+            .unwrap()
+            .values()
+            .cloned()
+            .collect();
+        dirs.iter().map(|dir| storage::dir_size(dir)).sum::<u64>()
+            + storage::dir_size(&self.clip_sync.cache_root().join(LEGACY_RECV_DIR))
+            + storage::dir_size(&std::env::temp_dir().join(LEGACY_RECV_DIR))
+    }
+
+    /// 清理传输缓存：删除不属于进行中传输的临时目录与旧版本残留，返回释放的字节数
     pub fn clear_cache(&self) -> u64 {
-        let root = std::env::temp_dir().join("clipflow-recv");
         let active: HashSet<String> = self
             .downloads
             .lock()
@@ -143,24 +164,114 @@ impl Sharing {
             .keys()
             .map(|(share_id, _)| share_id.clone())
             .collect();
-        let entries = match std::fs::read_dir(&root) {
-            Ok(entries) => entries,
-            Err(_) => return 0,
-        };
 
         let mut freed = 0u64;
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_dir() || active.contains(&entry.file_name().to_string_lossy().to_string()) {
-                continue;
-            }
-            freed += dir_size(&path);
-            if let Err(err) = std::fs::remove_dir_all(&path) {
-                tracing::warn!(path = %path.display(), error = %err, "清理传输缓存失败");
-            }
+        let stale: Vec<(String, PathBuf)> = self
+            .partial_dirs
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(share_id, _)| !active.contains(*share_id))
+            .map(|(share_id, dir)| (share_id.clone(), dir.clone()))
+            .collect();
+        for (share_id, dir) in stale {
+            freed += storage::dir_size(&dir);
+            remove_partial_dir(&dir);
+            self.partial_dirs.lock().unwrap().remove(&share_id);
         }
+
+        freed += self.cleanup_legacy_recv(&active);
+        self.write_partial_registry();
         tracing::info!(bytes = freed, "传输缓存已清理");
         freed
+    }
+
+    /// 清理旧版本集中式接收目录里不属于进行中传输的残片
+    fn cleanup_legacy_recv(&self, active: &HashSet<String>) -> u64 {
+        let mut freed = 0u64;
+        for root in [
+            self.clip_sync.cache_root().join(LEGACY_RECV_DIR),
+            std::env::temp_dir().join(LEGACY_RECV_DIR),
+        ] {
+            let Ok(entries) = std::fs::read_dir(&root) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_dir()
+                    || active.contains(&entry.file_name().to_string_lossy().to_string())
+                {
+                    continue;
+                }
+                freed += storage::dir_size(&path);
+                let _ = std::fs::remove_dir_all(&path);
+            }
+            let _ = std::fs::remove_dir(&root);
+        }
+        freed
+    }
+
+    fn partial_registry_path(&self) -> PathBuf {
+        self.clip_sync.cache_root().join("partials.txt")
+    }
+
+    /// 记录临时目录清单，供下次启动清理异常退出留下的残片
+    fn register_partial(&self, share_id: &str, dir: &Path) {
+        self.partial_dirs
+            .lock()
+            .unwrap()
+            .insert(share_id.to_string(), dir.to_path_buf());
+        self.write_partial_registry();
+    }
+
+    /// 共享结束（完成或取消）后删除临时目录
+    fn cleanup_partial(&self, share_id: &str) {
+        let dir = self.partial_dirs.lock().unwrap().remove(share_id);
+        if let Some(dir) = dir {
+            remove_partial_dir(&dir);
+        }
+        self.write_partial_registry();
+    }
+
+    fn write_partial_registry(&self) {
+        let path = self.partial_registry_path();
+        let dirs = self.partial_dirs.lock().unwrap();
+        if dirs.is_empty() {
+            let _ = std::fs::remove_file(&path);
+            return;
+        }
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let content = dirs
+            .iter()
+            .map(|(share_id, dir)| format!("{share_id}\t{}", dir.display()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if let Err(err) = std::fs::write(&path, content) {
+            tracing::warn!(error = %err, "写入传输临时目录清单失败");
+        }
+    }
+
+    /// 启动时清理上次运行遗留的临时目录
+    fn cleanup_stale_partials(&self) {
+        let path = self.partial_registry_path();
+        let Ok(content) = std::fs::read_to_string(&path) else {
+            return;
+        };
+        for line in content.lines() {
+            let Some((_, raw)) = line.split_once('\t') else {
+                continue;
+            };
+            let dir = PathBuf::from(raw);
+            // 只清理约定的临时目录，避免误删用户文件
+            if !is_partial_subdir(&dir) {
+                continue;
+            }
+            remove_partial_dir(&dir);
+        }
+        let _ = std::fs::remove_file(&path);
+        tracing::info!("已清理上次运行遗留的传输临时目录");
     }
 
     fn emit_progress(&self, share_id: &str, file_id: &str, name: &str, received: u64, total: u64) {
@@ -213,7 +324,6 @@ impl Sharing {
 
         let mut files = Vec::new();
         let mut outgoing_files = Vec::new();
-        let mut total_bytes = 0u64;
         for raw in paths {
             let path = PathBuf::from(&raw);
             let metadata = tokio::fs::metadata(&path)
@@ -225,24 +335,11 @@ impl Sharing {
                     return Err(format!("{} 是空文件夹", path.display()));
                 }
                 for (file_path, relative) in entries {
-                    push_share_file(
-                        file_path,
-                        Some(relative),
-                        &mut files,
-                        &mut outgoing_files,
-                        &mut total_bytes,
-                    )
-                    .await?;
+                    push_share_file(file_path, Some(relative), &mut files, &mut outgoing_files)
+                        .await?;
                 }
             } else if metadata.is_file() {
-                push_share_file(
-                    path,
-                    None,
-                    &mut files,
-                    &mut outgoing_files,
-                    &mut total_bytes,
-                )
-                .await?;
+                push_share_file(path, None, &mut files, &mut outgoing_files).await?;
             } else {
                 return Err(format!("{} 不是普通文件或文件夹", path.display()));
             }
@@ -314,12 +411,16 @@ impl Sharing {
             return Err("未选择要接收的文件".to_string());
         }
 
-        let temp_dir = std::env::temp_dir()
-            .join("clipflow-recv")
-            .join(share_id);
+        // 临时文件放在保存目录内，完成后同卷 rename 即可，不额外占用一份空间
+        let temp_dir = target.join(PARTIAL_DIR).join(share_id);
         tokio::fs::create_dir_all(&temp_dir)
             .await
             .map_err(|err| format!("创建临时目录失败：{err}"))?;
+        if let Err(err) = ensure_space(&target, selected.iter().map(|file| file.size).sum()) {
+            remove_partial_dir(&temp_dir);
+            return Err(err);
+        }
+        self.register_partial(share_id, &temp_dir);
 
         {
             let mut downloads = self.downloads.lock().unwrap();
@@ -447,6 +548,7 @@ impl Sharing {
             };
             if share_done {
                 self.incoming.lock().unwrap().remove(share_id);
+                self.cleanup_partial(share_id);
             }
             self.emit_offers();
         }
@@ -518,14 +620,6 @@ impl Sharing {
         }
         if payload.files.is_empty() || payload.files.len() > MAX_SHARE_FILES {
             tracing::warn!(files = payload.files.len(), "共享清单文件数量非法，已忽略");
-            return;
-        }
-        if payload.files.iter().any(|file| file.size > MAX_FILE_BYTES) {
-            tracing::warn!("共享清单包含超过 2 GiB 的文件，已忽略");
-            return;
-        }
-        if payload.files.iter().map(|file| file.size).sum::<u64>() > MAX_SHARE_BYTES {
-            tracing::warn!("共享清单总大小超限，已忽略");
             return;
         }
 
@@ -820,6 +914,7 @@ impl Sharing {
                 .lock()
                 .unwrap()
                 .retain(|(sid, _)| sid != share_id);
+            self.cleanup_partial(share_id);
             self.emit_offers();
         }
         share_done
@@ -934,7 +1029,7 @@ async fn stream_file(
         hash: file.meta.hash.clone(),
     };
     match manager
-        .send_json(&device_id, MSG_TRANSFER_COMPLETE, &complete)
+        .send_json_ordered(&device_id, MSG_TRANSFER_COMPLETE, &complete)
         .await
     {
         Ok(()) => {
@@ -974,13 +1069,12 @@ async fn hash_file(path: PathBuf) -> Result<(u64, String), String> {
     .map_err(|err| err.to_string())?
 }
 
-/// 校验单个待分享文件并加入清单，同时累加总大小
+/// 校验单个待分享文件并加入清单
 async fn push_share_file(
     path: PathBuf,
     relative_path: Option<String>,
     files: &mut Vec<ShareFileMeta>,
     outgoing_files: &mut Vec<OutgoingFile>,
-    total_bytes: &mut u64,
 ) -> Result<(), String> {
     if files.len() >= MAX_SHARE_FILES {
         return Err(format!("单次最多分享 {MAX_SHARE_FILES} 个文件"));
@@ -990,16 +1084,6 @@ async fn push_share_file(
         .map_err(|err| format!("无法读取 {}：{err}", path.display()))?;
     if !metadata.is_file() {
         return Err(format!("{} 不是普通文件", path.display()));
-    }
-    if metadata.len() > MAX_FILE_BYTES {
-        return Err(format!("{} 超过单文件 2 GiB 限制", path.display()));
-    }
-    *total_bytes += metadata.len();
-    if *total_bytes > MAX_SHARE_BYTES {
-        return Err(format!(
-            "单次分享总大小不能超过 {} GiB",
-            MAX_SHARE_BYTES / 1024 / 1024 / 1024
-        ));
     }
     let name = path
         .file_name()
@@ -1077,24 +1161,85 @@ fn safe_relative_path(raw: &str) -> Option<PathBuf> {
     }
 }
 
-/// 统计目录（含子项）占用字节数
-fn dir_size(path: &Path) -> u64 {
-    let Ok(entries) = std::fs::read_dir(path) else {
-        return 0;
-    };
-    let mut total = 0u64;
-    for entry in entries.flatten() {
-        let meta = match entry.metadata() {
-            Ok(meta) => meta,
-            Err(_) => continue,
-        };
-        if meta.is_dir() {
-            total += dir_size(&entry.path());
-        } else {
-            total += meta.len();
-        }
+/// 删除临时子目录；父目录 .clipflow-part 为空时一并移除
+fn remove_partial_dir(dir: &Path) {
+    let _ = std::fs::remove_dir_all(dir);
+    if let Some(parent) = dir.parent() {
+        let _ = std::fs::remove_dir(parent);
     }
-    total
+}
+
+/// 判断是否为约定的传输临时子目录（.../.clipflow-part/<share_id>）
+fn is_partial_subdir(dir: &Path) -> bool {    dir.parent()
+        .and_then(|parent| parent.file_name())
+        .and_then(|name| name.to_str())
+        == Some(PARTIAL_DIR)
+}
+
+/// 空间预检：目标卷剩余空间需覆盖「需求 × 1.1 + 1 GiB」余量
+fn ensure_space(target: &Path, required: u64) -> Result<(), String> {
+    let Some(free) = available_space(target) else {
+        return Ok(());
+    };
+    let need = required
+        .saturating_add(required / 10)
+        .saturating_add(1024 * 1024 * 1024);
+    if free < need {
+        return Err(format!(
+            "磁盘空间不足：需要约 {}，当前可用 {}",
+            format_bytes(need),
+            format_bytes(free)
+        ));
+    }
+    Ok(())
+}
+
+/// 目标目录所在卷的可用字节数；无法获取时返回 None（跳过校验）
+#[cfg(windows)]
+fn available_space(path: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut free = 0u64;
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut free,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        None
+    } else {
+        Some(free)
+    }
+}
+
+#[cfg(not(windows))]
+fn available_space(_path: &Path) -> Option<u64> {
+    None
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
 }
 
 /// 将临时文件移动到目标路径；临时目录与保存目录不在同一磁盘卷时，

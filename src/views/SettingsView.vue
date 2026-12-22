@@ -29,6 +29,8 @@ const cacheStatus = ref('')
 const clearingCache = ref(false)
 
 onMounted(async () => {
+  // 每次进入设置页刷新缓存占用，避免展示过期数字
+  net.refreshCacheInfo().catch(() => {})
   try {
     autostartEnabled.value = await isAutostartEnabled()
   } catch (err) {
@@ -115,13 +117,35 @@ async function clearSaveDir() {
   }
 }
 
+async function pickCacheDir() {
+  settingsError.value = ''
+  const dir = await open({ directory: true })
+  if (!dir || Array.isArray(dir)) return
+  try {
+    cacheStatus.value = ''
+    await net.setCacheDir(dir)
+  } catch (err) {
+    settingsError.value = `设置缓存目录失败：${String(err)}`
+  }
+}
+
+async function resetCacheDir() {
+  settingsError.value = ''
+  try {
+    cacheStatus.value = ''
+    await net.setCacheDir(null)
+  } catch (err) {
+    settingsError.value = `恢复默认缓存目录失败：${String(err)}`
+  }
+}
+
 async function clearCache() {
   settingsError.value = ''
   cacheStatus.value = ''
   clearingCache.value = true
   try {
     const freed = await net.clearCache()
-    cacheStatus.value = freed ? `已释放 ${formatSize(freed)} 临时空间` : '没有需要清理的缓存'
+    cacheStatus.value = freed ? `已释放 ${formatSize(freed)} 缓存空间` : '没有需要清理的缓存'
   } catch (err) {
     settingsError.value = `清理缓存失败：${String(err)}`
   } finally {
@@ -288,8 +312,26 @@ function testDeviceName(deviceId: string, deviceName: string) {
 
     <div class="switch-row">
       <div class="switch-text">
-        <span class="switch-title">传输缓存</span>
-        <span class="switch-desc">{{ cacheStatus || '中断或失败的传输会留下临时文件，可安全清理' }}</span>
+        <span class="switch-title">缓存目录</span>
+        <span class="switch-desc ellipsis">{{ net.cacheDir || '加载中…' }}</span>
+      </div>
+      <div class="row-actions">
+        <button class="btn" @click="pickCacheDir">选择目录</button>
+        <button v-if="net.cacheDirCustom" class="btn ghost" @click="resetCacheDir">
+          恢复默认
+        </button>
+      </div>
+    </div>
+
+    <div class="switch-row">
+      <div class="switch-text">
+        <span class="switch-title">缓存占用</span>
+        <span class="switch-desc">
+          {{
+            cacheStatus ||
+            `历史图片与传输临时文件共占用 ${formatSize(net.cacheUsage)}，清理会同时清空剪贴板历史`
+          }}
+        </span>
       </div>
       <button class="btn" :disabled="clearingCache" @click="clearCache">
         {{ clearingCache ? '清理中…' : '清理缓存' }}

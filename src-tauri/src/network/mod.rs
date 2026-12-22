@@ -109,9 +109,15 @@ pub struct PendingPairingView {
     pub created_at: i64,
 }
 
+/// 控制消息队列容量：心跳、配对、剪贴板等小消息
+pub const CONTROL_QUEUE: usize = 16;
+/// 文件块队列容量：8 × 256 KiB ≈ 2 MiB 在途数据，形成发送背压
+pub const DATA_QUEUE: usize = 8;
+
 struct PeerHandle {
     conn_id: Uuid,
-    sender: mpsc::UnboundedSender<Vec<u8>>,
+    control: mpsc::Sender<Vec<u8>>,
+    data: mpsc::Sender<Vec<u8>>,
 }
 
 pub struct NetworkManager {
@@ -221,12 +227,46 @@ impl NetworkManager {
     }
 
     pub async fn send_raw(&self, device_id: &str, bytes: Vec<u8>) -> Result<(), String> {
-        let peers = self.peers.read().await;
-        let peer = peers
-            .get(device_id)
-            .ok_or_else(|| "设备未连接".to_string())?;
-        peer.sender
+        let sender = {
+            let peers = self.peers.read().await;
+            peers.get(device_id).map(|peer| peer.control.clone())
+        }
+        .ok_or_else(|| "设备未连接".to_string())?;
+        sender
             .send(bytes)
+            .await
+            .map_err(|_| "发送失败：连接已关闭".to_string())
+    }
+
+    /// 控制消息非阻塞发送：队列满时丢弃，避免慢设备拖慢其它设备
+    pub async fn try_send_raw(&self, device_id: &str, bytes: Vec<u8>) {
+        let sender = {
+            let peers = self.peers.read().await;
+            peers.get(device_id).map(|peer| peer.control.clone())
+        };
+        if let Some(sender) = sender {
+            if sender.try_send(bytes).is_err() {
+                tracing::debug!(device_id = %device_id, "控制队列已满，丢弃消息");
+            }
+        }
+    }
+
+    /// 作为文件块同一有序通道发送的消息（如传输完成），避免被小消息插队
+    pub async fn send_json_ordered<T: Serialize>(
+        &self,
+        device_id: &str,
+        message_type: &str,
+        payload: &T,
+    ) -> Result<(), String> {
+        let bytes = self.build_frame(message_type, payload);
+        let sender = {
+            let peers = self.peers.read().await;
+            peers.get(device_id).map(|peer| peer.data.clone())
+        }
+        .ok_or_else(|| "设备未连接".to_string())?;
+        sender
+            .send(bytes)
+            .await
             .map_err(|_| "发送失败：连接已关闭".to_string())
     }
 
@@ -244,24 +284,26 @@ impl NetworkManager {
         self.peers.read().await.keys().cloned().collect()
     }
 
-    /// 向所有已配对在线设备广播一条二进制载荷消息
+    /// 向所有已配对在线设备广播一条二进制载荷消息（控制队列满时丢弃）
     pub async fn broadcast_raw(&self, message_type: &str, payload: Vec<u8>) {
         let header = FrameHeader::new(&self.local.device_id, message_type);
         let bytes = encode_frame(&header, &payload);
-        let senders: Vec<mpsc::UnboundedSender<Vec<u8>>> = {
+        let senders: Vec<mpsc::Sender<Vec<u8>>> = {
             let peers = self.peers.read().await;
-            peers.values().map(|peer| peer.sender.clone()).collect()
+            peers.values().map(|peer| peer.control.clone()).collect()
         };
         if senders.is_empty() {
             tracing::debug!(message_type, "没有在线设备，消息未发送");
             return;
         }
         for sender in senders {
-            let _ = sender.send(bytes.clone());
+            if sender.try_send(bytes.clone()).is_err() {
+                tracing::debug!(message_type, "控制队列已满，丢弃广播");
+            }
         }
     }
 
-    /// 向指定已配对设备发送一条二进制载荷消息
+    /// 向指定已配对设备发送一条文件块消息（有界队列形成背压）
     pub async fn send_binary(
         &self,
         device_id: &str,
@@ -270,22 +312,32 @@ impl NetworkManager {
     ) -> Result<(), String> {
         let header = FrameHeader::new(&self.local.device_id, message_type);
         let bytes = encode_frame(&header, &payload);
-        self.send_raw(device_id, bytes).await
+        let sender = {
+            let peers = self.peers.read().await;
+            peers.get(device_id).map(|peer| peer.data.clone())
+        }
+        .ok_or_else(|| "设备未连接".to_string())?;
+        sender
+            .send(bytes)
+            .await
+            .map_err(|_| "发送失败：连接已关闭".to_string())
     }
 
-    /// 向所有已配对在线设备广播一条消息
+    /// 向所有已配对在线设备广播一条消息（控制队列满时丢弃）
     pub async fn broadcast_json<T: Serialize>(&self, message_type: &str, payload: &T) {
         let bytes = self.build_frame(message_type, payload);
-        let senders: Vec<mpsc::UnboundedSender<Vec<u8>>> = {
+        let senders: Vec<mpsc::Sender<Vec<u8>>> = {
             let peers = self.peers.read().await;
-            peers.values().map(|peer| peer.sender.clone()).collect()
+            peers.values().map(|peer| peer.control.clone()).collect()
         };
         if senders.is_empty() {
             tracing::debug!(message_type, "没有在线设备，消息未发送");
             return;
         }
         for sender in senders {
-            let _ = sender.send(bytes.clone());
+            if sender.try_send(bytes.clone()).is_err() {
+                tracing::debug!(message_type, "控制队列已满，丢弃广播");
+            }
         }
     }
 
@@ -306,7 +358,8 @@ impl NetworkManager {
         info: DeviceInfo,
         remote_addr: SocketAddr,
         direction: Direction,
-        sender: mpsc::UnboundedSender<Vec<u8>>,
+        control: mpsc::Sender<Vec<u8>>,
+        data: mpsc::Sender<Vec<u8>>,
         conn_id: Uuid,
     ) -> bool {
         let is_trusted = self.trusted.read().await.contains_key(&info.device_id);
@@ -320,7 +373,14 @@ impl NetworkManager {
             if peers.contains_key(&info.device_id) {
                 return false;
             }
-            peers.insert(info.device_id.clone(), PeerHandle { conn_id, sender });
+            peers.insert(
+                info.device_id.clone(),
+                PeerHandle {
+                    conn_id,
+                    control,
+                    data,
+                },
+            );
         }
 
         let mut devices = self.devices.write().await;
@@ -696,9 +756,7 @@ fn spawn_heartbeat(manager: Arc<NetworkManager>) {
             ticker.tick().await;
             for device_id in manager.peer_ids().await {
                 let bytes = manager.empty_frame(protocol::MSG_HEARTBEAT);
-                if let Err(err) = manager.send_raw(&device_id, bytes).await {
-                    tracing::debug!(device_id = %device_id, error = %err, "心跳发送失败");
-                }
+                manager.try_send_raw(&device_id, bytes).await;
             }
         }
     });

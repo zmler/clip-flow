@@ -39,6 +39,9 @@ export const useNetworkStore = defineStore('network', () => {
   })
   const notifyEnabled = ref(true)
   const defaultSaveDir = ref<string | null>(null)
+  const cacheDir = ref('')
+  const cacheDirCustom = ref(false)
+  const cacheUsage = ref(0)
   const ready = ref(false)
 
   async function refresh() {
@@ -50,6 +53,14 @@ export const useNetworkStore = defineStore('network', () => {
     settings.value = await api.getSyncSettings()
     notifyEnabled.value = await api.getNotifyEnabled()
     defaultSaveDir.value = await api.getDefaultSaveDir()
+    await refreshCacheInfo()
+  }
+
+  async function refreshCacheInfo() {
+    const info = await api.getCacheInfo()
+    cacheDir.value = info.dir
+    cacheDirCustom.value = info.custom
+    cacheUsage.value = info.usage
   }
 
   async function init() {
@@ -199,8 +210,20 @@ export const useNetworkStore = defineStore('network', () => {
     defaultSaveDir.value = await api.setDefaultSaveDir(dir)
   }
 
+  async function setCacheDir(dir: string | null) {
+    const info = await api.setCacheDir(dir)
+    cacheDir.value = info.dir
+    cacheDirCustom.value = info.custom
+    cacheUsage.value = info.usage
+    // 切换缓存目录会清空历史记录
+    history.value = await api.listHistory()
+  }
+
   async function clearCache() {
-    return api.clearTransferCache()
+    const freed = await api.clearCache()
+    history.value = await api.listHistory()
+    await refreshCacheInfo()
+    return freed
   }
 
   async function copyHistory(id: string) {
@@ -234,9 +257,13 @@ export const useNetworkStore = defineStore('network', () => {
     settings,
     notifyEnabled,
     defaultSaveDir,
+    cacheDir,
+    cacheDirCustom,
+    cacheUsage,
     ready,
     init,
     refresh,
+    refreshCacheInfo,
     connect,
     disconnect,
     accept,
@@ -252,6 +279,7 @@ export const useNetworkStore = defineStore('network', () => {
     cancelTransfer,
     setNotify,
     setDefaultSaveDir,
+    setCacheDir,
     clearCache,
     copyHistory,
     setHistoryLimit,

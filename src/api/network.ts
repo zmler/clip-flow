@@ -189,6 +189,24 @@ export const setDefaultSaveDir = (dir: string | null) =>
 /** 清理接收传输残留的临时文件，返回释放的字节数 */
 export const clearTransferCache = () => invoke<number>('clear_transfer_cache')
 
+export interface CacheInfo {
+  /** 当前生效的缓存目录 */
+  dir: string
+  /** 是否为用户自定义目录 */
+  custom: boolean
+  /** 当前缓存占用字节数 */
+  usage: number
+}
+
+export const getCacheInfo = () => invoke<CacheInfo>('get_cache_info')
+
+/** 设置缓存目录；传 null 恢复默认（系统临时目录） */
+export const setCacheDir = (dir: string | null) =>
+  invoke<CacheInfo>('set_cache_dir', { dir })
+
+/** 清理历史图片与传输临时缓存，返回释放的字节数 */
+export const clearCache = () => invoke<number>('clear_cache')
+
 export const setNotifyEnabled = (enabled: boolean) =>
   invoke<boolean>('set_notify_enabled', { enabled })
 

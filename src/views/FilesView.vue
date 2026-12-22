@@ -121,7 +121,7 @@ async function openSavedFile(path: string) {
 
     <div class="dropzone" @click="pickFiles">
       <span class="drop-title">拖放文件或文件夹到窗口，或点击选择文件</span>
-      <span class="drop-desc">单文件不超过 2 GiB，单次最多 200 个文件、总计 8 GiB；文件夹会递归展开</span>
+      <span class="drop-desc">单次最多 200 个文件，大小仅受接收方磁盘剩余空间限制；文件夹会递归展开</span>
     </div>
     <button class="btn ghost small folder-btn" @click="pickFolder">选择文件夹</button>
 
@@ -177,6 +177,7 @@ async function openSavedFile(path: string) {
       已设置默认保存位置，收到的文件会自动保存到 {{ net.defaultSaveDir }}（可在设置中修改）。
     </p>
     <p v-else class="hint">文件不会自动保存；对方确认并选择目录后才开始传输。</p>
+    <p class="hint">单次最多 200 个文件，传输大小仅受目标磁盘剩余空间限制。</p>
 
     <ul v-if="progressList.length" class="inbox">
       <li v-for="item in progressList" :key="item.shareId + item.fileId" class="inbox-item">

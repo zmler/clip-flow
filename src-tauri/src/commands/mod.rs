@@ -223,6 +223,53 @@ pub async fn set_default_save_dir(
     state.network.clip_sync().set_default_save_dir(dir)
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CacheInfoView {
+    pub dir: String,
+    pub custom: bool,
+    pub usage: u64,
+}
+
+fn cache_info(state: &State<'_, AppState>) -> CacheInfoView {
+    let sync = state.network.clip_sync();
+    CacheInfoView {
+        dir: sync.cache_dir_display(),
+        custom: sync.cache_dir_custom(),
+        usage: sync.history_cache_usage() + state.sharing.cache_usage(),
+    }
+}
+
+/// 读取缓存目录、是否自定义与当前占用
+#[tauri::command]
+pub async fn get_cache_info(state: State<'_, AppState>) -> Result<CacheInfoView, String> {
+    Ok(cache_info(&state))
+}
+
+/// 设置缓存目录；传空值恢复默认（系统临时目录）
+#[tauri::command]
+pub async fn set_cache_dir(
+    state: State<'_, AppState>,
+    dir: Option<String>,
+) -> Result<CacheInfoView, String> {
+    state.network.clip_sync().set_cache_dir(dir)?;
+    Ok(cache_info(&state))
+}
+
+/// 清理历史缓存与传输残留，返回释放的字节数
+#[tauri::command]
+pub async fn clear_cache(state: State<'_, AppState>) -> Result<u64, String> {
+    let sync = state.network.clip_sync().clone();
+    let sharing = state.sharing.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let history = sync.clear_history();
+        let transfer = sharing.clear_cache();
+        history + transfer
+    })
+    .await
+    .map_err(|err| err.to_string())
+}
+
 /// 清理接收传输留下的临时缓存文件，返回释放的字节数
 #[tauri::command]
 pub async fn clear_transfer_cache(state: State<'_, AppState>) -> Result<u64, String> {
