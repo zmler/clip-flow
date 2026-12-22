@@ -9,6 +9,7 @@
 param(
     [Parameter()] [string] $Version,
     [Parameter()] [string] $KeyPath = "C:\Users\EDY\clipflow\clipflow-updater.key",
+    [Parameter()] [string] $Token,
     [Parameter()] [switch] $DryRun,
     [Parameter()] [switch] $SkipPush
 )
@@ -28,13 +29,39 @@ try {
     if ($gitStatus) { throw "working tree dirty - commit or stash first: $gitStatus" }
     Write-Host "  OK  git clean" -ForegroundColor Green
 
-    if (-not (Get-Command gh -ErrorAction SilentlyContinue)) { throw "gh CLI not installed. winget install GitHub.cli" }
-    $null = gh auth status 2>&1
-    if ($LASTEXITCODE -ne 0) { throw "gh not authenticated. Run: gh auth login" }
-    Write-Host "  OK  gh CLI authenticated" -ForegroundColor Green
-
     if (-not (Test-Path $KeyPath)) { throw "signing key not found: $KeyPath" }
     Write-Host "  OK  signing key: $KeyPath" -ForegroundColor Green
+
+    # Determine release method: gh CLI preferred, REST API via token as fallback
+    $useGh = [bool](Get-Command gh -ErrorAction SilentlyContinue)
+    if ($useGh) {
+        $null = gh auth status 2>&1
+        if ($LASTEXITCODE -ne 0) { $useGh = $false }
+    }
+
+    if (-not $useGh -and -not $Token) {
+        # Try to extract from Git Credential Manager (common on Windows with Git for Windows)
+        try {
+            $cred = & git credential fill 2>$null <<EOF
+protocol=https
+host=github.com
+
+EOF
+            if ($LASTEXITCODE -eq 0) {
+                foreach ($line in ($cred -split "`n")) {
+                    if ($line -match '^password=(.+)$') { $Token = $Matches[1].Trim(); break }
+                }
+            }
+        } catch {}
+    }
+
+    if ($useGh) {
+        Write-Host "  OK  using gh CLI" -ForegroundColor Green
+    } elseif ($Token) {
+        Write-Host "  OK  using REST API + token" -ForegroundColor Green
+    } else {
+        throw "no gh CLI and no GitHub token. Either install gh (winget install GitHub.cli) or pass -Token <your_pat>"
+    }
 
     # ----- 2. version -----
     $pkgPath = Join-Path $repoRoot "package.json"
@@ -116,11 +143,43 @@ try {
     }
 
     Write-Host "==> Create GitHub Release v$Version" -ForegroundColor Cyan
-    & gh release create "v$Version" `
-        --title "v$Version" `
-        --notes "Bug fixes and improvements in v$Version." `
-        ($assets -join " ")
-    if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }
+
+    $releaseBody = @{
+        tag_name = "v$Version"
+        name     = "v$Version"
+        body     = "Bug fixes and improvements in v$Version."
+        generate_release_notes = $true
+    }
+
+    if ($useGh) {
+        & gh release create "v$Version" `
+            --title "v$Version" `
+            --notes "Bug fixes and improvements in v$Version." `
+            ($assets -join " ")
+        if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }
+    } else {
+        # REST API path
+        $apiHeaders = @{
+            Authorization = "Bearer $Token"
+            Accept        = "application/vnd.github+json"
+        }
+        $release = Invoke-RestMethod -Method Post `
+            -Uri "https://api.github.com/repos/zmler/clip-flow/releases" `
+            -Headers $apiHeaders `
+            -ContentType "application/json" `
+            -Body ($releaseBody | ConvertTo-Json)
+        $uploadUrl = $release.upload_url -replace '\{.*\}', ''
+
+        foreach ($asset in $assets) {
+            $name = [System.IO.Path]::GetFileName($asset)
+            Write-Host "    uploading $name ..." -ForegroundColor DarkGray
+            Invoke-RestMethod -Method Post `
+                -Uri ($uploadUrl + "?name=$name") `
+                -Headers $apiHeaders `
+                -ContentType "application/octet-stream" `
+                -Body ([System.IO.File]::ReadAllBytes($asset)) | Out-Null
+        }
+    }
     Write-Host "  OK  Release v$Version created" -ForegroundColor Green
 
     # ----- 7. online verify -----
