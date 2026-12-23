@@ -83,6 +83,20 @@ function Get-GitHubToken {
     return $null
 }
 
+# Push with retry - GitHub SSH occasionally times out on flaky networks.
+function Invoke-GitPush {
+    param([string[]] $PushArgs, [int] $Retry = 3)
+    for ($i = 1; $i -le $Retry; $i++) {
+        & git push @PushArgs
+        if ($LASTEXITCODE -eq 0) { return }
+        if ($i -lt $Retry) {
+            Write-Host "  push failed, retry $i/$($Retry - 1) in 5s ..." -ForegroundColor Yellow
+            Start-Sleep -Seconds 5
+        }
+    }
+    throw "git push $($PushArgs -join ' ') failed after $Retry attempts"
+}
+
 # Remove build cache and artifacts that do not belong to the current version.
 function Invoke-Cleanup {
     param([string] $Version, [string] $NsisDir, [string] $MsiDir, [string] $ReleaseDir)
@@ -156,7 +170,7 @@ try {
     if ($Version -ne $currentVersion) {
         $pkg.version = $Version
         $json = $pkg | ConvertTo-Json -Depth 20
-        [System.IO.File]::WriteAllText($pkgPath, $json + [Environment]::NewLine, $utf8NoBom)
+        [System.IO.File]::WriteAllText($pkgPath, $json + "`n", $utf8NoBom)
         Write-Host "  OK  package.json updated" -ForegroundColor Green
     }
 
@@ -244,16 +258,16 @@ try {
     Write-Host "==> Commit version and tag v$Version" -ForegroundColor Cyan
     if ($Version -ne $currentVersion) {
         & git add package.json
+        if (Test-Path (Join-Path $repoRoot "package-lock.json")) { & git add package-lock.json }
         & git commit -m "chore: release v$Version"
         if ($LASTEXITCODE -ne 0) { throw "git commit failed" }
     }
+    # From here on the version is committed - never restore package.json afterwards.
+    $versionCommitted = $true
     & git tag -f "v$Version"
     if ($LASTEXITCODE -ne 0) { throw "git tag failed" }
-    & git push origin main
-    if ($LASTEXITCODE -ne 0) { throw "git push main failed" }
-    & git push origin "v$Version" --force
-    if ($LASTEXITCODE -ne 0) { throw "git push tag failed" }
-    $versionCommitted = $true
+    Invoke-GitPush -PushArgs @("origin", "main")
+    Invoke-GitPush -PushArgs @("origin", "v$Version", "--force")
     Write-Host "  OK  commit and tag pushed" -ForegroundColor Green
 
     # ----- 8. GitHub release -----
@@ -341,6 +355,7 @@ try {
     # Do not leave a half-bumped version behind when the run failed before committing.
     if (-not $versionCommitted -and $originalPkg -and (Test-Path $pkgPath)) {
         [System.IO.File]::WriteAllText($pkgPath, $originalPkg, $utf8NoBom)
+        & git checkout -- package-lock.json 2>$null
         Write-Host "  package.json restored after failure" -ForegroundColor Yellow
     }
     Pop-Location
