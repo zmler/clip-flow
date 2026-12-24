@@ -7,6 +7,7 @@
 #   .\scripts\release.ps1 -Version 1.2.2    # use explicit version
 #   .\scripts\release.ps1 -DryRun           # build + commit + tag + push, skip GitHub release
 #   .\scripts\release.ps1 -SkipPush         # local build only
+#   .\scripts\release.ps1 -SkipPull         # do not pull from remote (offline / flaky network)
 #   .\scripts\release.ps1 -NoCleanup        # keep old artifacts
 [CmdletBinding()]
 param(
@@ -15,6 +16,7 @@ param(
     [Parameter()] [string] $Token,
     [Parameter()] [switch] $DryRun,
     [Parameter()] [switch] $SkipPush,
+    [Parameter()] [switch] $SkipPull,
     [Parameter()] [switch] $NoCleanup
 )
 
@@ -148,10 +150,14 @@ try {
     Write-Host "  OK  signing key: $KeyPath" -ForegroundColor Green
 
     # ----- 2. pull latest code -----
-    Write-Host "==> Pull latest code" -ForegroundColor Cyan
-    & git pull --ff-only
-    if ($LASTEXITCODE -ne 0) { throw "git pull --ff-only failed - resolve divergence first" }
-    Write-Host "  OK  up to date" -ForegroundColor Green
+    if ($SkipPull) {
+        Write-Host "==> SkipPull: using local code as-is" -ForegroundColor Yellow
+    } else {
+        Write-Host "==> Pull latest code" -ForegroundColor Cyan
+        & git pull --ff-only
+        if ($LASTEXITCODE -ne 0) { throw "git pull --ff-only failed - resolve divergence first" }
+        Write-Host "  OK  up to date" -ForegroundColor Green
+    }
 
     # ----- 3. version -----
     $originalPkg = Get-Content $pkgPath -Raw
