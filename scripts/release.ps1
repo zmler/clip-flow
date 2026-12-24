@@ -63,6 +63,9 @@ function Get-GitHubToken {
         $outFile = [System.IO.Path]::GetTempFileName()
         $errFile = [System.IO.Path]::GetTempFileName()
         try {
+            # Non-interactive: GCM would otherwise pop up UI and fail in background runs.
+            $env:GIT_TERMINAL_PROMPT = "0"
+            $env:GCM_INTERACTIVE = "never"
             [System.IO.File]::WriteAllText($inFile, "protocol=https`r`nhost=github.com`r`n`r`n", [System.Text.Encoding]::ASCII)
             Start-Process -FilePath "git" -ArgumentList "credential fill" `
                 -RedirectStandardInput $inFile -RedirectStandardOutput $outFile `
@@ -73,6 +76,8 @@ function Get-GitHubToken {
             }
         } finally {
             Remove-Item $inFile, $outFile, $errFile -Force -ErrorAction SilentlyContinue
+            Remove-Item Env:\GIT_TERMINAL_PROMPT -ErrorAction SilentlyContinue
+            Remove-Item Env:\GCM_INTERACTIVE -ErrorAction SilentlyContinue
         }
     } catch {}
 
